@@ -1,7 +1,6 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 
-
 #include "MockCLib.hpp"
 #include "QC/Node/Remap.hpp"
 #include "QC/sample/BufferManager.hpp"
@@ -1045,9 +1044,9 @@ TEST( NodeRemapConfig, GlobalBufferMapInvalidId )
 }
 
 /**
- * @brief Test GetOptions returns version information
- * @coverage RemapConfig.cpp lines 163-170 (GetOptions method)
- * @expected Returns string containing version
+ * @brief Test GetOptions returns version information and full JSON Schema
+ * @coverage RemapConfig.cpp GetOptions() — schema-load path
+ * @expected Returns string containing version, config schema, and $defs
  */
 TEST( NodeRemapConfig, GetOptionsReturnsVersion )
 {
@@ -1057,6 +1056,136 @@ TEST( NodeRemapConfig, GetOptionsReturnsVersion )
     ASSERT_EQ( QC_STATUS_OK, config.GetOptions( options ) );
     EXPECT_FALSE( options.empty() );
     EXPECT_NE( std::string::npos, options.find( "\"version\"" ) );
+}
+
+/**
+ * @brief Test GetOptions returns a complete self-describing JSON Schema
+ * @coverage RemapConfig.cpp GetOptions() — full schema structure
+ *
+ * Verifies the Draft 2020-12 schema output:
+ *   - version (packed QCNODE_REMAP_VERSION)
+ *   - config wrapper ($schema, type, required, properties.static.$ref)
+ *   - config.$defs.staticConfig (title, properties, allOf)
+ *   - config.$defs.schemaVersion (const "1.0.0")
+ *   - config.$defs.nonEmptyString
+ *   - Schema is cached: second call returns identical output
+ */
+TEST( NodeRemapConfig, GetOptions_SchemaStructure )
+{
+    QC::Logger logger;
+    QC::Node::RemapConfig config( logger, nullptr );
+    std::string options;
+    ASSERT_EQ( QC_STATUS_OK, config.GetOptions( options ) );
+    ASSERT_FALSE( options.empty() );
+
+    QC::DataTree dt;
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, dt.Load( options, errors ) );
+
+    // version — packed QCNODE_REMAP_VERSION integer
+    ASSERT_TRUE( dt.Exists( "version" ) );
+    EXPECT_EQ( static_cast<uint32_t>( QCNODE_REMAP_VERSION ), dt.Get<uint32_t>( "version", 0 ) );
+
+    // config wrapper — Draft 2020-12 schema with $refs into config.$defs
+    ASSERT_TRUE( dt.Exists( "config" ) );
+    EXPECT_EQ( "https://json-schema.org/draft/2020-12/schema",
+               dt.Get<std::string>( "config.$schema", "" ) );
+    EXPECT_EQ( "object", dt.Get<std::string>( "config.type", "" ) );
+    EXPECT_EQ( "#/$defs/staticConfig", dt.Get<std::string>( "config.properties.static.$ref", "" ) );
+    EXPECT_FALSE( dt.Get<bool>( "config.additionalProperties", true ) );
+
+    // config.$defs.staticConfig — schema body
+    ASSERT_TRUE( dt.Exists( "config.$defs.staticConfig" ) );
+    EXPECT_EQ( "Remap Static Config",
+               dt.Get<std::string>( "config.$defs.staticConfig.title", "" ) );
+    EXPECT_EQ(
+            "#/$defs/schemaVersion",
+            dt.Get<std::string>( "config.$defs.staticConfig.properties.schemaVersion.$ref", "" ) );
+
+    // processorType enum must include cpu, gpu, htp0..htp3
+    std::vector<std::string> procEnum = dt.Get<std::string>(
+            "config.$defs.staticConfig.properties.processorType.enum", std::vector<std::string>{} );
+    EXPECT_FALSE( procEnum.empty() );
+    EXPECT_NE( procEnum.end(), std::find( procEnum.begin(), procEnum.end(), "htp0" ) );
+    EXPECT_NE( procEnum.end(), std::find( procEnum.begin(), procEnum.end(), "cpu" ) );
+
+    // outputFormat enum: rgb, bgr
+    std::vector<std::string> fmtEnum = dt.Get<std::string>(
+            "config.$defs.staticConfig.properties.outputFormat.enum", std::vector<std::string>{} );
+    EXPECT_NE( fmtEnum.end(), std::find( fmtEnum.begin(), fmtEnum.end(), "rgb" ) );
+    EXPECT_NE( fmtEnum.end(), std::find( fmtEnum.begin(), fmtEnum.end(), "bgr" ) );
+
+    // allOf — at least the normalize and processorType constraint branches
+    std::vector<QC::DataTree> allOf;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "config.$defs.staticConfig.allOf", allOf ) );
+    EXPECT_GE( allOf.size(), 2u );
+
+    // SOC discriminator: properties.socId.const is patched to QC_TARGET_SOC
+    // at construction. The allOf array carries SOC-narrowing branches; the
+    // branch whose `if.properties.socId.const` matches the build's SOC (or,
+    // for the non-8797 case, the "not"-shaped branch) is the one that
+    // actually fires at validation time.
+    EXPECT_EQ( static_cast<uint32_t>( QC_TARGET_SOC ),
+               dt.Get<uint32_t>( "config.$defs.staticConfig.properties.socId.const", 0U ) );
+
+#if ( QC_TARGET_SOC == 8797 )
+    constexpr uint32_t kExpectedCoreMax = 3U;
+    std::vector<std::string> kExpectedProcs = { "cpu", "gpu", "htp0", "htp1", "htp2", "htp3" };
+#else
+    constexpr uint32_t kExpectedCoreMax = 0U;
+    std::vector<std::string> kExpectedProcs = { "cpu", "gpu", "htp0", "htp1" };
+#endif
+    bool foundSocBranch = false;
+    for ( auto &branch : allOf )
+    {
+#if ( QC_TARGET_SOC == 8797 )
+        uint32_t branchSoc = branch.Get<uint32_t>( "if.properties.socId.const", UINT32_MAX );
+        if ( branchSoc != static_cast<uint32_t>( QC_TARGET_SOC ) )
+        {
+            continue;
+        }
+#else
+        // Non-8797 branch is expressed as a negation ("if.not.properties.socId.const"
+        // == 8797) rather than a direct const match — there's no single SOC value
+        // to match against, so key off the shape instead.
+        if ( !branch.Exists( "if.not.properties.socId.const" ) )
+        {
+            continue;
+        }
+#endif
+        foundSocBranch = true;
+        EXPECT_EQ( kExpectedCoreMax,
+                   branch.Get<uint32_t>( "then.properties.coreId.maximum", UINT32_MAX ) );
+        std::vector<std::string> actualProcs = branch.Get<std::string>(
+                "then.properties.processorType.enum", std::vector<std::string>{} );
+        EXPECT_EQ( kExpectedProcs, actualProcs );
+        break;
+    }
+    EXPECT_TRUE( foundSocBranch ) << "No allOf branch matched QC_TARGET_SOC = " << QC_TARGET_SOC;
+
+    // config.$defs.schemaVersion — const "1.0.0"
+    ASSERT_TRUE( dt.Exists( "config.$defs.schemaVersion" ) );
+    EXPECT_EQ( "1.0.0", dt.Get<std::string>( "config.$defs.schemaVersion.const", "" ) );
+
+    // config.$defs.nonEmptyString
+    ASSERT_TRUE( dt.Exists( "config.$defs.nonEmptyString" ) );
+    EXPECT_EQ( "string", dt.Get<std::string>( "config.$defs.nonEmptyString.type", "" ) );
+    EXPECT_EQ( 1U, dt.Get<uint32_t>( "config.$defs.nonEmptyString.minLength", 0U ) );
+
+    // inputs array schema — items must have required fields
+    ASSERT_TRUE( dt.Exists( "config.$defs.staticConfig.properties.inputs" ) );
+    EXPECT_EQ( "array",
+               dt.Get<std::string>( "config.$defs.staticConfig.properties.inputs.type", "" ) );
+
+    // examples — at least one example in staticConfig
+    std::vector<QC::DataTree> examples;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "config.$defs.staticConfig.examples", examples ) );
+    EXPECT_GT( examples.size(), 0u );
+
+    // Schema is cached: second call must return identical output
+    std::string options2;
+    ASSERT_EQ( QC_STATUS_OK, config.GetOptions( options2 ) );
+    EXPECT_EQ( options, options2 );
 }
 
 // ============================================================================

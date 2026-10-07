@@ -1,10 +1,206 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 
-#include "QC/Node/Remap.hpp"
 #include "QC/Infras/Memory/UtilsBase.hpp"
+#include "QC/Node/Remap.hpp"
 #include "RemapImpl.hpp"
 #include <unistd.h>
+
+// JSON Schema (Draft 2020-12) bodies, embedded as raw strings.
+// The full GetOptions() output structure:
+//   version   — QCNODE_REMAP_VERSION packed integer (compile-time)
+//   config    — self-contained Draft 2020-12 schema with $defs so the user
+//               can paste `config` into JEdison standalone.
+//
+// Design notes:
+//   - config.$defs carries staticConfig, schemaVersion, nonEmptyString.
+//   - config.properties.static.$ref → "#/$defs/staticConfig"
+//   - Per-SOC constraints (processorType enum, coreId bounds) expressed via
+//     allOf if/then branches keyed on socId.
+//   - Remap has no dynamic config — VerifyAndSet only looks up "static"
+//     (a "dynamic"-only config falls through to QC_STATUS_OUT_OF_BOUND, see
+//     VerifyAndSet below) — so only staticConfig is defined here.
+//   - "type", "schemaVersion" and "socId" are declared required/const for
+//     schema consumers but are NOT independently enforced by
+//     VerifyStaticConfig below — these are schema-only discriminators, not
+//     fields VerifyAndSet rejects a config for omitting or mismatching.
+
+static const std::string REMAP_STATIC_CONFIG_SCHEMA = R"json({
+    "type": "object",
+    "title": "Remap Static Config",
+    "required": ["schemaVersion", "type", "name", "id", "socId"],
+    "additionalProperties": false,
+    "properties": {
+        "name":          { "type": "string",
+                           "description": "Node unique name." },
+        "type":          { "type": "string", "const": "Remap",
+                           "description": "Node type identifier. Always \"Remap\" for the Remap node." },
+        "id":            { "type": "integer", "minimum": 0, "maximum": 255,
+                           "description": "Node unique ID." },
+        "schemaVersion": { "$ref": "#/$defs/schemaVersion" },
+        "socId":         { "type": "integer",
+                           "description": "Target SOC ID. Patched to a const at construction from the QC_TARGET_SOC compile-time macro; the user MUST include this in their static config and the value must match the build target. Drives the SOC-specific narrowing rules in allOf below (processorType enum, coreId bounds)." },
+        "logLevel":      { "type": "string", "default": "ERROR",
+                           "enum": ["VERBOSE","DEBUG","INFO","WARN","ERROR"],
+                           "description": "Log verbosity level." },
+        "executeMode":   { "type": "string", "default": "sync",
+                           "enum": ["sync"],
+                           "description": "Execution mode for ProcessFrameDescriptor. Remap always runs synchronously today — ParseStaticConfig hardcodes QC_EXECUTE_MODE_SYNC and there is no callback-driven async path." },
+        "processorType": { "type": "string", "default": "htp0",
+                           "enum": ["cpu","gpu","htp0","htp1","htp2","htp3"],
+                           "description": "Base enum is the union of all SOCs' supported processors. Per-SOC allOf branches narrow this to the actually-valid subset for the active build — htp2/htp3 are only accepted when socId is 8797 (see FadasSrv::Init / FadasRemap.cpp)." },
+        "coreId":        { "type": "integer", "minimum": 0, "maximum": 3, "default": 0,
+                           "description": "DSP core ID. Base bound is the loosest case (0..3, matching socId==8797's htp0 NSP multi-core addressing — see FadasSrv::Init). Per-SOC/per-processor allOf branches below only narrow from here, down to 0 for every other socId and for cpu/gpu/htp1/htp2/htp3 (which have no multi-core addressing)." },
+        "outputWidth":   { "type": "integer", "minimum": 1, "default": 1024,
+                           "description": "Output image width in pixels." },
+        "outputHeight":  { "type": "integer", "minimum": 1, "default": 1024,
+                           "description": "Output image height in pixels." },
+        "outputFormat":  { "type": "string", "enum": ["rgb","bgr"], "default": "rgb",
+                           "description": "Output pixel format." },
+        "bEnableUndistortion": { "type": "boolean", "default": false,
+                                 "description": "Enable geometric undistortion using pre-baked X/Y float maps. When true, each input entry must supply mapXBufferId and mapYBufferId." },
+        "bEnableNormalize":    { "type": "boolean", "default": false,
+                                 "description": "Enable per-channel linear normalisation: out = (in - sub) * mul + add. When true, RSub/RMul/RAdd/GSub/GMul/GAdd/BSub/BMul/BAdd must be provided." },
+        "RSub": { "type": "number", "description": "R-channel subtract value. Required when bEnableNormalize is true." },
+        "RMul": { "type": "number", "description": "R-channel multiply value. Required when bEnableNormalize is true." },
+        "RAdd": { "type": "number", "description": "R-channel add value. Required when bEnableNormalize is true." },
+        "GSub": { "type": "number", "description": "G-channel subtract value. Required when bEnableNormalize is true." },
+        "GMul": { "type": "number", "description": "G-channel multiply value. Required when bEnableNormalize is true." },
+        "GAdd": { "type": "number", "description": "G-channel add value. Required when bEnableNormalize is true." },
+        "BSub": { "type": "number", "description": "B-channel subtract value. Required when bEnableNormalize is true." },
+        "BMul": { "type": "number", "description": "B-channel multiply value. Required when bEnableNormalize is true." },
+        "BAdd": { "type": "number", "description": "B-channel add value. Required when bEnableNormalize is true." },
+        "cpuThreadsAffinity": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "integer", "minimum": 0 },
+            "description": "CPU core affinity list for CPU-processor remap workers. Required when processorType is cpu. All values must be non-negative online CPU core IDs (e.g. [12,13,14,15] on SA8797 Linux)."
+        },
+        "inputs": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "description": "Per-input image configuration. Length must equal numOfInputs; maximum is QC_MAX_INPUTS (32).",
+            "items": {
+                "type": "object",
+                "required": ["inputWidth","inputHeight","inputFormat",
+                             "mapWidth","mapHeight",
+                             "roiX","roiY","roiWidth","roiHeight"],
+                "additionalProperties": false,
+                "properties": {
+                    "inputWidth":   { "type": "integer", "minimum": 1,
+                                      "description": "Input image width in pixels." },
+                    "inputHeight":  { "type": "integer", "minimum": 1,
+                                      "description": "Input image height in pixels." },
+                    "inputFormat":  { "type": "string",
+                                      "enum": ["rgb","uyvy","nv12","nv12_ubwc"],
+                                      "description": "Input pixel format." },
+                    "mapWidth":     { "type": "integer", "minimum": 1,
+                                      "description": "Remap map width (= output ROI width)." },
+                    "mapHeight":    { "type": "integer", "minimum": 1,
+                                      "description": "Remap map height (= output ROI height)." },
+                    "roiX":         { "type": "integer", "minimum": 0,
+                                      "description": "ROI upper-left X in the output coordinate system." },
+                    "roiY":         { "type": "integer", "minimum": 0,
+                                      "description": "ROI upper-left Y in the output coordinate system." },
+                    "roiWidth":     { "type": "integer", "minimum": 1,
+                                      "description": "ROI width. Must equal mapWidth." },
+                    "roiHeight":    { "type": "integer", "minimum": 1,
+                                      "description": "ROI height. Must equal mapHeight." },
+                    "mapXBufferId": { "type": "integer", "minimum": 0, "maximum": 65535,
+                                      "description": "Buffer ID for the X-direction float32 map. Required when bEnableUndistortion is true." },
+                    "mapYBufferId": { "type": "integer", "minimum": 0, "maximum": 65535,
+                                      "description": "Buffer ID for the Y-direction float32 map. Required when bEnableUndistortion is true." }
+                }
+            }
+        },
+        "bufferIds": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0, "maximum": 65535 },
+            "uniqueItems": true,
+            "description": "Buffer IDs pre-registered to this node at Initialize() time. Opaque indices into QCNodeInit_t.buffers."
+        },
+        "deRegisterAllBuffersWhenStop": { "type": "boolean", "default": false,
+                                          "description": "Deregister all buffers from FADAS when Stop() is called." },
+        "noPadding": { "type": "boolean", "default": false,
+                       "description": "Requests the output image buffer without stride/scanline padding. Passed through to Memory::UtilsBase::SetImagePropsFromImageBasicProp; outputFormat is always rgb/bgr (packed), which that call always accepts regardless of this flag, so it currently has no observable effect on Remap's output buffer layout." }
+    },
+    "allOf": [
+        {
+            "if":   { "properties": { "bEnableNormalize": { "const": true } },
+                      "required": ["bEnableNormalize"] },
+            "then": { "required": ["RSub","RMul","RAdd","GSub","GMul","GAdd","BSub","BMul","BAdd"] }
+        },
+        {
+            "if":   { "properties": { "processorType": { "const": "cpu" } },
+                      "required": ["processorType"] },
+            "then": { "required": ["cpuThreadsAffinity"] }
+        },
+        {
+            "if":   { "properties": { "bEnableUndistortion": { "const": true } },
+                      "required": ["bEnableUndistortion"] },
+            "then": { "properties": { "inputs": { "items": {
+                      "required": ["mapXBufferId","mapYBufferId"] } } } }
+        },
+
+        { "if":   { "properties": { "socId": { "const": 8797 } }, "required": ["socId"] },
+          "then": { "properties": {
+                    "processorType": { "enum": ["cpu","gpu","htp0","htp1","htp2","htp3"] },
+                    "coreId":        { "maximum": 3 } } } },
+        { "if":   { "not": { "properties": { "socId": { "const": 8797 } },
+                             "required": ["socId"] } },
+          "then": { "properties": {
+                    "processorType": { "enum": ["cpu","gpu","htp0","htp1"] },
+                    "coreId":        { "maximum": 0 } } } },
+
+        {
+            "if":   { "properties": { "processorType": { "enum": ["cpu","gpu"] } },
+                      "required": ["processorType"] },
+            "then": { "properties": { "coreId": { "maximum": 0 } } }
+        },
+        {
+            "if":   { "properties": { "processorType": { "enum": ["htp1","htp2","htp3"] } },
+                      "required": ["processorType"] },
+            "then": { "properties": { "coreId": { "maximum": 0 } } }
+        }
+    ],
+    "examples": [
+        {
+            "schemaVersion":   "1.0.0",
+            "type":            "Remap",
+            "id":              0,
+            "socId":           8797,
+            "name":            "remap_cam0",
+            "processorType":   "htp0",
+            "coreId":          0,
+            "outputWidth":     1152,
+            "outputHeight":    800,
+            "outputFormat":    "bgr",
+            "bEnableUndistortion": false,
+            "bEnableNormalize":    false,
+            "inputs": [
+                {
+                    "inputWidth":  1920, "inputHeight": 1024,
+                    "inputFormat": "nv12",
+                    "mapWidth":    1152, "mapHeight":   800,
+                    "roiX": 0, "roiY": 0, "roiWidth": 1152, "roiHeight": 800
+                }
+            ]
+        }
+    ]
+})json";
+
+static const std::string REMAP_SCHEMA_VERSION = R"json({
+    "type": "string",
+    "const": "1.0.0",
+    "description": "Config schema version. Fixed at \"1.0.0\" for this node revision."
+})json";
+
+static const std::string REMAP_NON_EMPTY_STRING = R"json({
+    "type": "string",
+    "minLength": 1,
+    "description": "Non-empty string."
+})json";
 
 
 namespace QC
@@ -35,6 +231,19 @@ QCStatus_e RemapConfig::VerifyStaticConfig( DataTree &dt, std::string &errors )
     {
         errors += "the processorType is invalid, ";
         status = QC_STATUS_BAD_ARGUMENTS;
+    }
+
+    /* cpuThreadsAffinity is mandatory for CPU processor — no silent fallback.
+     * The FADAS SDK uses its own CPU enumeration internally; if any requested
+     * core is offline, FadasRemap_CreateWorkers() returns nullptr. */
+    if ( QC_PROCESSOR_CPU == processorType )
+    {
+        if ( !dt.Exists( "cpuThreadsAffinity" ) )
+        {
+            errors += "cpuThreadsAffinity is required when processorType is cpu "
+                      "(provide a list of online CPU core IDs, e.g. [12,13,14,15]), ";
+            status = QC_STATUS_BAD_ARGUMENTS;
+        }
     }
 
     if ( dt.Exists( "bufferIds" ) )
@@ -215,10 +424,10 @@ QCStatus_e RemapConfig::ParseStaticConfig( DataTree &dt, std::string &errors )
         for ( uint32_t i = 0U; i < config.params.numOfInputs; ++i )
         {
             const Remap_InputConfig_t &inputConfig = config.params.inputConfigs[i];
-            config.inputs.push_back( { "input" + std::to_string( i ), QC_BUFFER_TYPE_IMAGE,
-                                       Memory::ImageBasicProps_t( inputConfig.inputWidth,
-                                                                   inputConfig.inputHeight,
-                                                                   inputConfig.inputFormat ) } );
+            config.inputs.push_back(
+                    { "input" + std::to_string( i ), QC_BUFFER_TYPE_IMAGE,
+                      Memory::ImageBasicProps_t( inputConfig.inputWidth, inputConfig.inputHeight,
+                                                 inputConfig.inputFormat ) } );
         }
         Memory::ImageBasicProps_t outputBasicProps(
                 config.params.numOfInputs, config.params.outputWidth, config.params.outputHeight,
@@ -272,12 +481,182 @@ QCStatus_e RemapConfig::VerifyAndSet( const std::string config, std::string &err
     return status;
 }
 
+// ---- LoadJson helper: parses a schema literal into a DataTree, logging and
+// resetting to empty on failure so callers never see partial data. File-local
+// (not a RemapConfig member) since it is only ever used by GetOptions() below
+// to parse the file-scope schema literals. ----
+static QCStatus_e LoadJson( const std::string &json, DataTree &dt )
+{
+    std::string errors;
+    QCStatus_e status = dt.Load( json, errors );
+    if ( QC_STATUS_OK != status )
+    {
+        QC_LOG_ERROR( "RemapConfig::LoadJson failed (status=%d): %s", status, errors.c_str() );
+        dt = DataTree();
+    }
+    return status;
+}
+
+// Serializes one QCBufferDescriptorInfo_t into the buffer-descriptor shape
+// used by buffers.inputs/outputs. Remap only ever populates the image
+// variants (ImageBasicProps_t for inputs, ImageProps_t for outputs; see
+// ParseStaticConfig above), so only those are handled.
+static DataTree ConvertBufferDescriptorInfoToJson( const QCBufferDescriptorInfo_t &info )
+{
+    DataTree entry;
+
+    entry.Set<std::string>( "name", info.name );
+    entry.Set<std::string>( "bufferType", QC_BUFFER_TYPE_IMAGE == info.bufferType ? "image" : "" );
+
+    const Memory::ImageBasicProps_t *pProps =
+            std::get_if<Memory::ImageBasicProps_t>( &info.bufProps );
+    const Memory::ImageProps_t *pFullProps = std::get_if<Memory::ImageProps_t>( &info.bufProps );
+
+    if ( nullptr != pProps )
+    {
+        entry.SetImageFormat( "imageProps.format", pProps->format );
+        entry.Set<uint32_t>( "imageProps.width", pProps->width );
+        entry.Set<uint32_t>( "imageProps.height", pProps->height );
+    }
+    else if ( nullptr != pFullProps )
+    {
+        entry.SetImageFormat( "imageProps.format", pFullProps->format );
+        entry.Set<uint32_t>( "imageProps.width", pFullProps->width );
+        entry.Set<uint32_t>( "imageProps.height", pFullProps->height );
+
+        const uint32_t numPlanes = pFullProps->numPlanes;
+        std::vector<uint32_t> stride( pFullProps->stride, pFullProps->stride + numPlanes );
+        std::vector<uint32_t> actualHeight( pFullProps->actualHeight,
+                                            pFullProps->actualHeight + numPlanes );
+        std::vector<uint32_t> planeBufSize( pFullProps->planeBufSize,
+                                            pFullProps->planeBufSize + numPlanes );
+        entry.Set<uint32_t>( "imageProps.numPlanes", numPlanes );
+        entry.Set<uint32_t>( "imageProps.stride", stride );
+        entry.Set<uint32_t>( "imageProps.actualHeight", actualHeight );
+        entry.Set<uint32_t>( "imageProps.planeBufSize", planeBufSize );
+    }
+
+    return entry;
+}
+
+// Build the node's {name, id} mapping from logical buffer name to
+// globalBufferId in NodeFrameDescriptor. Inputs come first (id=0..n-1),
+// output(s) follow (id=n..n+m-1), matching the ordering ParseStaticConfig
+// uses when it builds config.inputs/config.outputs above.
+static std::vector<DataTree>
+BuildBufferIdMap( const std::vector<QCBufferDescriptorInfo_t> &inputs,
+                  const std::vector<QCBufferDescriptorInfo_t> &outputs )
+{
+    std::vector<DataTree> result;
+    uint32_t globalId = 0;
+
+    for ( auto &info : inputs )
+    {
+        DataTree entry;
+        entry.Set<std::string>( "name", info.name );
+        entry.Set<uint32_t>( "id", globalId++ );
+        result.push_back( entry );
+    }
+
+    for ( auto &info : outputs )
+    {
+        DataTree entry;
+        entry.Set<std::string>( "name", info.name );
+        entry.Set<uint32_t>( "id", globalId++ );
+        result.push_back( entry );
+    }
+
+    return result;
+}
+
 QCStatus_e RemapConfig::GetOptions( std::string &options )
 {
+    // Build the self-describing schema once and cache it.
+    // Gated by m_bSchemaLoaded so subsequent calls skip the JSON parsing.
+    // If any LoadJson fails (malformed schema literal), log and return the
+    // (empty) m_options; the flag stays false so a future call can retry.
+    if ( false == m_bSchemaLoaded )
+    {
+        DataTree staticSchema;
+        DataTree schemaVersion;
+        DataTree nonEmptyString;
+        QCStatus_e loadStatus = QC_STATUS_OK;
 
-    DataTree dt;
-    dt.Set<uint32_t>( "version", QCNODE_REMAP_VERSION );
-    m_options = dt.Dump();
+        loadStatus = LoadJson( REMAP_STATIC_CONFIG_SCHEMA, staticSchema );
+        if ( QC_STATUS_OK == loadStatus )
+        {
+            loadStatus = LoadJson( REMAP_SCHEMA_VERSION, schemaVersion );
+        }
+        if ( QC_STATUS_OK == loadStatus )
+        {
+            loadStatus = LoadJson( REMAP_NON_EMPTY_STRING, nonEmptyString );
+        }
+        if ( QC_STATUS_OK != loadStatus )
+        {
+            QC_ERROR( "RemapConfig: failed to parse one of the file-scope schema "
+                      "literals; m_options remains empty." );
+            return loadStatus;
+        }
+
+        // Discriminator: pin properties.socId.const to the build's
+        // QC_TARGET_SOC. The schema body itself carries SOC-narrowing
+        // rules for every SOC we know about (in allOf); this const
+        // pins which branch's `if` actually fires for instances
+        // validated against this build's schema.
+        staticSchema.Set<uint32_t>( "properties.socId.const", QC_TARGET_SOC );
+
+        // version — packed QCNODE_REMAP_VERSION integer (compile-time)
+        m_optionsTree.Set<uint32_t>( "version", QCNODE_REMAP_VERSION );
+
+        // config — self-contained Draft 2020-12 schema. Carries its own
+        // $defs so the user can copy `config` and paste into JEdison
+        // standalone without dragging anything else along.
+        m_optionsTree.Set<std::string>( "config.$schema",
+                                        "https://json-schema.org/draft/2020-12/schema" );
+        m_optionsTree.Set<std::string>( "config.type", "object" );
+        std::vector<std::string> configRequired = { "static" };
+        m_optionsTree.Set( "config.required", configRequired );
+        m_optionsTree.Set<std::string>( "config.properties.static.$ref", "#/$defs/staticConfig" );
+        m_optionsTree.Set<bool>( "config.additionalProperties", false );
+
+        m_optionsTree.Set( "config.$defs.staticConfig", staticSchema );
+        m_optionsTree.Set( "config.$defs.schemaVersion", schemaVersion );
+        m_optionsTree.Set( "config.$defs.nonEmptyString", nonEmptyString );
+
+        m_bSchemaLoaded = true;
+    }
+
+    // buffers / bufferIdMap — built from config.inputs/config.outputs on
+    // RemapImplConfig_t, which ParseStaticConfig fully populates (one entry
+    // per configured input, one "output") the moment VerifyAndSet() succeeds.
+    // Building this list is cheap (plain vector iteration over already-parsed
+    // config, no additional work), so it is recomputed on every GetOptions()
+    // call rather than cached, which keeps it correct whether GetOptions() is
+    // called before or after Initialize().
+    // m_pRemapImpl is only null in unit tests that construct RemapConfig
+    // standalone without ever calling VerifyAndSet(); guard against that
+    // rather than dereferencing through Get().
+    std::vector<DataTree> inputBufs;
+    std::vector<DataTree> outputBufs;
+    std::vector<DataTree> globalMap;
+    if ( nullptr != m_pRemapImpl )
+    {
+        const RemapImplConfig_t &config = m_pRemapImpl->GetConifg();
+        for ( auto &info : config.inputs )
+        {
+            inputBufs.push_back( ConvertBufferDescriptorInfoToJson( info ) );
+        }
+        for ( auto &info : config.outputs )
+        {
+            outputBufs.push_back( ConvertBufferDescriptorInfoToJson( info ) );
+        }
+        globalMap = BuildBufferIdMap( config.inputs, config.outputs );
+    }
+    m_optionsTree.Set( "buffers.inputs", inputBufs );
+    m_optionsTree.Set( "buffers.outputs", outputBufs );
+    m_optionsTree.Set( "bufferIdMap", globalMap );
+
+    m_options = m_optionsTree.Dump();
 
     options = m_options;
     return QC_STATUS_OK;
