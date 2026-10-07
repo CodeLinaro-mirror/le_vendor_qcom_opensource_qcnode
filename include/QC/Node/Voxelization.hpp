@@ -126,14 +126,17 @@ public:
     virtual QCStatus_e VerifyAndSet( const std::string config, std::string &errors );
 
     /**
-     * @brief Get the configuration options as a string.
-     * @return A reference to the configuration options string.
+     * @brief Get Configuration Options
+     * @return A self-describing JSON Schema (Draft 2020-12) describing the full
+     *         configurable surface of the Voxelization node, plus runtime observations
+     *         (version). The output is loadable standalone in JSON-Schema tools
+     *         (e.g. JEdison) without any out-of-band documentation.
      */
     virtual QCStatus_e GetOptions( std::string &options );
 
     /**
-     * @brief Get the base configuration structure.
-     * @return A reference to the base configuration structure
+     * @brief Get the base configuration structure.
+     * @return A reference to the base configuration structure
      */
     virtual const QCNodeConfigBase_t &Get();
 
@@ -142,9 +145,20 @@ private:
     QCStatus_e ParseStaticConfig( DataTree &dt, std::string &errors );
     QCStatus_e GetInputMode( std::string &mode );
 
+    /**
+     * @brief Parse a JSON literal (used for the schema raw strings) into a DataTree.
+     * @param[in]  json  The raw JSON string.
+     * @param[out] dt    On success, the parsed DataTree.
+     * @return QC_STATUS_OK on success; the underlying DataTree::Load status on failure.
+     * @note On failure, dt is left in its default-constructed (empty) state.
+     */
+    static QCStatus_e LoadJson( const std::string &json, DataTree &dt );
+
 private:
     VoxelizationImpl *m_pVoxelImpl;
     std::string m_options;
+    DataTree m_optionsTree;
+    bool m_bSchemaLoaded = false;
 };
 
 

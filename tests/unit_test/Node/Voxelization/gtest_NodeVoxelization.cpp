@@ -14,6 +14,7 @@
 #include "QC/Node/Voxelization.hpp"
 #include "VoxelizationImpl.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -541,14 +542,156 @@ TEST( VoxelizationMonitor, VerifyAndSet_ReturnsUnsupported )
 }
 
 
-TEST( VoxelizationConfig, GetOptions_ReturnsEmptyString )
+TEST( VoxelizationConfig, GetOptions_SchemaStructure )
 {
     QC::Node::Voxelization voxel;
 
-    // GetOptions from Config interface should return empty string
     std::string options;
     ASSERT_EQ( QC_STATUS_OK, voxel.GetConfigurationIfs().GetOptions( options ) );
-    EXPECT_EQ( "", options );
+    ASSERT_FALSE( options.empty() );
+
+    QC::DataTree dt;
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, dt.Load( options, errors ) );
+
+    // version — packed QCNODE_VOXELIZATION_VERSION integer
+    ASSERT_TRUE( dt.Exists( "version" ) );
+    EXPECT_EQ( static_cast<uint32_t>( QCNODE_VOXELIZATION_VERSION ),
+               dt.Get<uint32_t>( "version", 0 ) );
+
+    // config wrapper — Draft 2020-12 schema with $refs into config.$defs
+    ASSERT_TRUE( dt.Exists( "config" ) );
+    EXPECT_EQ( "https://json-schema.org/draft/2020-12/schema",
+               dt.Get<std::string>( "config.$schema", "" ) );
+    EXPECT_EQ( "object", dt.Get<std::string>( "config.type", "" ) );
+    EXPECT_EQ( "#/$defs/staticConfig",
+               dt.Get<std::string>( "config.properties.static.$ref", "" ) );
+    EXPECT_FALSE( dt.Get<bool>( "config.additionalProperties", true ) );
+
+    // config.$defs.staticConfig — schema body
+    ASSERT_TRUE( dt.Exists( "config.$defs.staticConfig" ) );
+    EXPECT_EQ( "Voxelization Static Config",
+               dt.Get<std::string>( "config.$defs.staticConfig.title", "" ) );
+    EXPECT_EQ( "#/$defs/schemaVersion",
+               dt.Get<std::string>(
+                       "config.$defs.staticConfig.properties.schemaVersion.$ref", "" ) );
+
+    // type / executeMode — common params expected on every node, with
+    // node-specific narrowing (Voxelization only supports sync execution).
+    EXPECT_EQ( "Voxelization",
+               dt.Get<std::string>( "config.$defs.staticConfig.properties.type.const", "" ) );
+    std::vector<std::string> requiredFields = dt.Get<std::string>(
+            "config.$defs.staticConfig.required", std::vector<std::string>{} );
+    EXPECT_NE( requiredFields.end(),
+               std::find( requiredFields.begin(), requiredFields.end(), "type" ) );
+    EXPECT_EQ( "sync",
+               dt.Get<std::string>(
+                       "config.$defs.staticConfig.properties.executeMode.default", "" ) );
+    std::vector<std::string> executeModeEnum = dt.Get<std::string>(
+            "config.$defs.staticConfig.properties.executeMode.enum",
+            std::vector<std::string>{} );
+    ASSERT_EQ( 1U, executeModeEnum.size() );
+    EXPECT_EQ( "sync", executeModeEnum[0] );
+
+    // buffers / bufferIdMap — present (as empty placeholders) even before
+    // VerifyAndSet has been called.
+    std::vector<QC::DataTree> emptyInputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.inputs", emptyInputs ) );
+    EXPECT_TRUE( emptyInputs.empty() );
+    std::vector<QC::DataTree> emptyOutputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.outputs", emptyOutputs ) );
+    EXPECT_TRUE( emptyOutputs.empty() );
+    std::vector<QC::DataTree> emptyBufferIdMap;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "bufferIdMap", emptyBufferIdMap ) );
+    EXPECT_TRUE( emptyBufferIdMap.empty() );
+
+    std::vector<std::string> procEnum = dt.Get<std::string>(
+            "config.$defs.staticConfig.properties.processorType.enum",
+            std::vector<std::string>{} );
+    EXPECT_FALSE( procEnum.empty() );
+    EXPECT_NE( procEnum.end(), std::find( procEnum.begin(), procEnum.end(), "htp0" ) );
+    EXPECT_NE( procEnum.end(), std::find( procEnum.begin(), procEnum.end(), "cpu" ) );
+
+    std::vector<std::string> inputModeEnum = dt.Get<std::string>(
+            "config.$defs.staticConfig.properties.inputMode.enum",
+            std::vector<std::string>{} );
+    EXPECT_NE( inputModeEnum.end(),
+               std::find( inputModeEnum.begin(), inputModeEnum.end(), "xyzr" ) );
+    EXPECT_NE( inputModeEnum.end(),
+               std::find( inputModeEnum.begin(), inputModeEnum.end(), "xyzrt" ) );
+
+    // SOC discriminator: properties.socId.const is patched to QC_TARGET_SOC
+    // at construction.
+    EXPECT_EQ( static_cast<uint32_t>( QC_TARGET_SOC ),
+               dt.Get<uint32_t>( "config.$defs.staticConfig.properties.socId.const", 0U ) );
+
+    // allOf — gpu conditional-require branch + SOC-narrowing branch(es)
+    std::vector<QC::DataTree> allOf;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "config.$defs.staticConfig.allOf", allOf ) );
+    EXPECT_GE( allOf.size(), 2u );
+
+    bool foundGpuBranch = false;
+    bool foundSocBranch = false;
+#if ( QC_TARGET_SOC == 8797 )
+    std::vector<std::string> kExpectedProcs = { "htp0", "htp1", "htp2", "htp3", "cpu", "gpu" };
+#else
+    std::vector<std::string> kExpectedProcs = { "htp0", "htp1", "cpu", "gpu" };
+#endif
+    for ( auto &branch : allOf )
+    {
+        std::vector<std::string> requiredOnGpu =
+                branch.Get<std::string>( "then.required", std::vector<std::string>{} );
+        if ( ( "gpu" == branch.Get<std::string>( "if.properties.processorType.const", "" ) ) &&
+             ( false == requiredOnGpu.empty() ) )
+        {
+            foundGpuBranch = true;
+            EXPECT_NE( requiredOnGpu.end(),
+                       std::find( requiredOnGpu.begin(), requiredOnGpu.end(),
+                                  "plrPointsBufferId" ) );
+            EXPECT_NE( requiredOnGpu.end(),
+                       std::find( requiredOnGpu.begin(), requiredOnGpu.end(),
+                                  "coordToPlrIdxBufferId" ) );
+            continue;
+        }
+
+#if ( QC_TARGET_SOC == 8797 )
+        uint32_t branchSoc = branch.Get<uint32_t>( "if.properties.socId.const", UINT32_MAX );
+        if ( branchSoc != static_cast<uint32_t>( QC_TARGET_SOC ) )
+        {
+            continue;
+        }
+#else
+        if ( !branch.Exists( "if.not.properties.socId.const" ) )
+        {
+            continue;
+        }
+#endif
+        foundSocBranch = true;
+        std::vector<std::string> actualProcs = branch.Get<std::string>(
+                "then.properties.processorType.enum", std::vector<std::string>{} );
+        EXPECT_EQ( kExpectedProcs, actualProcs );
+    }
+    EXPECT_TRUE( foundGpuBranch ) << "No allOf branch found requiring gpu buffer ids";
+    EXPECT_TRUE( foundSocBranch ) << "No allOf branch matched QC_TARGET_SOC = " << QC_TARGET_SOC;
+
+    // config.$defs.schemaVersion — const "1.0.0"
+    ASSERT_TRUE( dt.Exists( "config.$defs.schemaVersion" ) );
+    EXPECT_EQ( "1.0.0", dt.Get<std::string>( "config.$defs.schemaVersion.const", "" ) );
+
+    // config.$defs.nonEmptyString
+    ASSERT_TRUE( dt.Exists( "config.$defs.nonEmptyString" ) );
+    EXPECT_EQ( "string", dt.Get<std::string>( "config.$defs.nonEmptyString.type", "" ) );
+    EXPECT_EQ( 1U, dt.Get<uint32_t>( "config.$defs.nonEmptyString.minLength", 0U ) );
+
+    // examples — at least one example in staticConfig
+    std::vector<QC::DataTree> examples;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "config.$defs.staticConfig.examples", examples ) );
+    EXPECT_GT( examples.size(), 0u );
+
+    // Schema is cached: second call must return identical output
+    std::string options2;
+    ASSERT_EQ( QC_STATUS_OK, voxel.GetConfigurationIfs().GetOptions( options2 ) );
+    EXPECT_EQ( options, options2 );
 }
 
 TEST( VoxelizationConfig, ConfigurationDescribesTensorPortsAndExecution )
@@ -591,6 +734,50 @@ TEST( VoxelizationConfig, ConfigurationDescribesTensorPortsAndExecution )
     EXPECT_EQ( 12000U, featureProps.dims[0] );
     EXPECT_EQ( 32U, featureProps.dims[1] );
     EXPECT_EQ( 10U, featureProps.dims[2] );
+}
+
+TEST( VoxelizationConfig, GetOptions_BuffersPopulatedAfterVerifyAndSet )
+{
+    DataTree dt;
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, dt.Load( g_Config_XYZR, errors ) );
+
+    QC::Node::Voxelization voxel;
+    ASSERT_EQ( QC_STATUS_OK,
+               voxel.GetConfigurationIfs().VerifyAndSet( dt.Dump(), errors ) );
+
+    std::string options;
+    ASSERT_EQ( QC_STATUS_OK, voxel.GetConfigurationIfs().GetOptions( options ) );
+
+    QC::DataTree optionsDt;
+    ASSERT_EQ( QC_STATUS_OK, optionsDt.Load( options, errors ) );
+
+    std::vector<QC::DataTree> inputs;
+    ASSERT_EQ( QC_STATUS_OK, optionsDt.Get( "buffers.inputs", inputs ) );
+    ASSERT_EQ( 1U, inputs.size() );
+    EXPECT_EQ( "pointCloud", inputs[0].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( "tensor", inputs[0].Get<std::string>( "bufferType", "" ) );
+    std::vector<uint32_t> inputDims =
+            inputs[0].Get<uint32_t>( "tensorProps.dims", std::vector<uint32_t>{} );
+    ASSERT_EQ( 2U, inputDims.size() );
+    EXPECT_EQ( 300000U, inputDims[0] );
+    EXPECT_EQ( 4U, inputDims[1] );
+
+    std::vector<QC::DataTree> outputs;
+    ASSERT_EQ( QC_STATUS_OK, optionsDt.Get( "buffers.outputs", outputs ) );
+    ASSERT_EQ( 2U, outputs.size() );
+    EXPECT_EQ( "coords", outputs[0].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( "features", outputs[1].Get<std::string>( "name", "" ) );
+
+    std::vector<QC::DataTree> bufferIdMap;
+    ASSERT_EQ( QC_STATUS_OK, optionsDt.Get( "bufferIdMap", bufferIdMap ) );
+    ASSERT_EQ( 3U, bufferIdMap.size() );
+    EXPECT_EQ( "pointCloud", bufferIdMap[0].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 0U, bufferIdMap[0].Get<uint32_t>( "id", UINT32_MAX ) );
+    EXPECT_EQ( "coords", bufferIdMap[1].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 1U, bufferIdMap[1].Get<uint32_t>( "id", UINT32_MAX ) );
+    EXPECT_EQ( "features", bufferIdMap[2].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 2U, bufferIdMap[2].Get<uint32_t>( "id", UINT32_MAX ) );
 }
 
 TEST( VoxelizationConfig, ConfigurationDescribesXYZRTCoordsOutput )
