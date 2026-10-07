@@ -29,6 +29,7 @@
 
 #include "Mock/OpticalFlowMock.hpp"
 #include "QC/sample/BufferManager.hpp"
+#include <algorithm>
 #include <string>
 
 using namespace QC::Node;
@@ -121,6 +122,51 @@ TEST_F( OpticalFlowConfigTest, VerifyAndSet_ZeroFrameRate )
     EXPECT_EQ( QC_STATUS_BAD_ARGUMENTS, status );
     EXPECT_FALSE( errors.empty() );
     EXPECT_NE( errors.find( "frame rate" ), std::string::npos );
+}
+
+// ============================================================================
+// VerifyAndSet Tests - Name Is Required (base class), Id Is Not
+// ============================================================================
+
+TEST_F( OpticalFlowConfigTest, VerifyAndSet_MissingName_Fails )
+{
+    // NodeConfigBase::VerifyAndSet (the shared base class) rejects a
+    // missing/empty static.name on the first call -- it needs the name to
+    // initialise the logger, before OpticalFlowConfigIfs::VerifyStaticConfig
+    // ever runs.
+    std::string config = R"({
+        "static": {
+            "width": 1920,
+            "height": 1024,
+            "fps": 30
+        }
+    })";
+
+    std::string errors;
+    QCStatus_e status = configIfs->VerifyAndSet( config, errors );
+
+    EXPECT_EQ( QC_STATUS_BAD_ARGUMENTS, status );
+    EXPECT_NE( errors.find( "no name specified" ), std::string::npos );
+}
+
+TEST_F( OpticalFlowConfigTest, VerifyAndSet_MissingId_StillSucceeds )
+{
+    // Unlike name, id has no enforcement anywhere (base class or
+    // OpticalFlowConfigIfs::VerifyStaticConfig) -- omitting it succeeds.
+    std::string config = R"({
+        "static": {
+            "name": "TEST",
+            "width": 1920,
+            "height": 1024,
+            "fps": 30
+        }
+    })";
+
+    std::string errors;
+    QCStatus_e status = configIfs->VerifyAndSet( config, errors );
+
+    EXPECT_EQ( QC_STATUS_OK, status );
+    EXPECT_TRUE( errors.empty() );
 }
 
 // ============================================================================
@@ -1073,13 +1119,216 @@ TEST_F( OpticalFlowConfigTest, VerifyAndSet_MultipleInvalidParameters )
 // GetOptions Test
 // ============================================================================
 
-TEST_F( OpticalFlowConfigTest, GetOptions_ReturnsNonEmptyString )
+TEST_F( OpticalFlowConfigTest, GetOptions_SchemaStructure )
 {
     std::string options;
     ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( options ) );
-    EXPECT_FALSE( options.empty() );
-    // Options should contain version information
-    EXPECT_NE( options.find( "version" ), std::string::npos );
+    ASSERT_FALSE( options.empty() );
+
+    QC::DataTree dt;
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, dt.Load( options, errors ) );
+
+    // version — packed QCNODE_OFL_VERSION integer
+    ASSERT_TRUE( dt.Exists( "version" ) );
+    EXPECT_EQ( static_cast<uint32_t>( QCNODE_OFL_VERSION ), dt.Get<uint32_t>( "version", 0 ) );
+
+    // config wrapper — Draft 2020-12 schema with $refs into config.$defs
+    ASSERT_TRUE( dt.Exists( "config" ) );
+    EXPECT_EQ( "https://json-schema.org/draft/2020-12/schema",
+               dt.Get<std::string>( "config.$schema", "" ) );
+    EXPECT_EQ( "object", dt.Get<std::string>( "config.type", "" ) );
+    EXPECT_EQ( "#/$defs/staticConfig",
+               dt.Get<std::string>( "config.properties.static.$ref", "" ) );
+    EXPECT_FALSE( dt.Get<bool>( "config.additionalProperties", true ) );
+
+    // config.$defs.staticConfig — schema body
+    ASSERT_TRUE( dt.Exists( "config.$defs.staticConfig" ) );
+    EXPECT_EQ( "Optical Flow Static Config",
+               dt.Get<std::string>( "config.$defs.staticConfig.title", "" ) );
+    EXPECT_EQ( "#/$defs/schemaVersion",
+               dt.Get<std::string>(
+                       "config.$defs.staticConfig.properties.schemaVersion.$ref", "" ) );
+
+    std::vector<std::string> formatEnum = dt.Get<std::string>(
+            "config.$defs.staticConfig.properties.format.enum", std::vector<std::string>{} );
+    EXPECT_NE( formatEnum.end(), std::find( formatEnum.begin(), formatEnum.end(), "nv12" ) );
+    EXPECT_NE( formatEnum.end(),
+               std::find( formatEnum.begin(), formatEnum.end(), "nv12_ubwc" ) );
+
+    // required — width/height/fps/type/name must be present. name is
+    // enforced by NodeConfigBase::VerifyAndSet (the shared base class),
+    // not by this node's own VerifyStaticConfig. id/schemaVersion have no
+    // enforcement anywhere and are left optional.
+    std::vector<std::string> required = dt.Get<std::string>(
+            "config.$defs.staticConfig.required", std::vector<std::string>{} );
+    EXPECT_NE( required.end(), std::find( required.begin(), required.end(), "width" ) );
+    EXPECT_NE( required.end(), std::find( required.begin(), required.end(), "height" ) );
+    EXPECT_NE( required.end(), std::find( required.begin(), required.end(), "fps" ) );
+    EXPECT_NE( required.end(), std::find( required.begin(), required.end(), "type" ) );
+    EXPECT_NE( required.end(), std::find( required.begin(), required.end(), "name" ) );
+    EXPECT_EQ( required.end(), std::find( required.begin(), required.end(), "id" ) );
+    EXPECT_EQ( required.end(), std::find( required.begin(), required.end(), "schemaVersion" ) );
+
+    // type / executeMode — common params expected on every node.
+    EXPECT_EQ( "OpticalFlow",
+               dt.Get<std::string>( "config.$defs.staticConfig.properties.type.const", "" ) );
+    EXPECT_EQ( "sync",
+               dt.Get<std::string>(
+                       "config.$defs.staticConfig.properties.executeMode.default", "" ) );
+
+    // config.$defs.schemaVersion — const "1.0.0"
+    ASSERT_TRUE( dt.Exists( "config.$defs.schemaVersion" ) );
+    EXPECT_EQ( "1.0.0", dt.Get<std::string>( "config.$defs.schemaVersion.const", "" ) );
+
+    // buffers / bufferIdMap — present (as empty placeholders) before
+    // VerifyAndSet has been called.
+    std::vector<QC::DataTree> emptyInputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.inputs", emptyInputs ) );
+    EXPECT_TRUE( emptyInputs.empty() );
+    std::vector<QC::DataTree> emptyOutputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.outputs", emptyOutputs ) );
+    EXPECT_TRUE( emptyOutputs.empty() );
+    std::vector<QC::DataTree> emptyBufferIdMap;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "bufferIdMap", emptyBufferIdMap ) );
+    EXPECT_TRUE( emptyBufferIdMap.empty() );
+
+    // examples — at least one example in staticConfig
+    std::vector<QC::DataTree> examples;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "config.$defs.staticConfig.examples", examples ) );
+    EXPECT_GT( examples.size(), 0u );
+
+    // Schema is cached: second call must return identical output
+    std::string options2;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( options2 ) );
+    EXPECT_EQ( options, options2 );
+}
+
+TEST_F( OpticalFlowConfigTest, GetOptions_BuffersPopulatedAfterVerifyAndSet )
+{
+    std::string config = R"({
+        "static": {
+            "name": "TEST",
+            "width": 1920,
+            "height": 1024,
+            "fps": 30,
+            "motionDirection": 2,
+            "confidenceOutputEn": true
+        }
+    })";
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->VerifyAndSet( config, errors ) );
+
+    std::string options;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( options ) );
+
+    DataTree dt;
+    ASSERT_EQ( QC_STATUS_OK, dt.Load( options, errors ) );
+
+    std::vector<DataTree> inputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.inputs", inputs ) );
+    ASSERT_EQ( 2U, inputs.size() );
+    EXPECT_EQ( "referenceImage", inputs[0].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( "image", inputs[0].Get<std::string>( "bufferType", "" ) );
+    EXPECT_EQ( "currentImage", inputs[1].Get<std::string>( "name", "" ) );
+
+    // motionDirection=2 (bidirectional) + confidenceOutputEn=true -> all 4
+    // optional outputs exist.
+    std::vector<DataTree> outputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.outputs", outputs ) );
+    ASSERT_EQ( 4U, outputs.size() );
+    EXPECT_EQ( "forwardMotion", outputs[0].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( "tensor", outputs[0].Get<std::string>( "bufferType", "" ) );
+    EXPECT_EQ( "backwardMotion", outputs[1].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( "forwardConfidence", outputs[2].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( "backwardConfidence", outputs[3].Get<std::string>( "name", "" ) );
+
+    std::vector<DataTree> bufferIdMap;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "bufferIdMap", bufferIdMap ) );
+    ASSERT_EQ( 6U, bufferIdMap.size() );
+    EXPECT_EQ( "referenceImage", bufferIdMap[0].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 0U, bufferIdMap[0].Get<uint32_t>( "id", UINT32_MAX ) );
+    EXPECT_EQ( "currentImage", bufferIdMap[1].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 1U, bufferIdMap[1].Get<uint32_t>( "id", UINT32_MAX ) );
+    EXPECT_EQ( "forwardMotion", bufferIdMap[2].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 2U, bufferIdMap[2].Get<uint32_t>( "id", UINT32_MAX ) );
+    EXPECT_EQ( "backwardMotion", bufferIdMap[3].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 3U, bufferIdMap[3].Get<uint32_t>( "id", UINT32_MAX ) );
+    EXPECT_EQ( "forwardConfidence", bufferIdMap[4].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 4U, bufferIdMap[4].Get<uint32_t>( "id", UINT32_MAX ) );
+    EXPECT_EQ( "backwardConfidence", bufferIdMap[5].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 5U, bufferIdMap[5].Get<uint32_t>( "id", UINT32_MAX ) );
+}
+
+TEST_F( OpticalFlowConfigTest, GetOptions_ForwardOnlyNoConfidence_OmitsOtherBuffers )
+{
+    std::string config = R"({
+        "static": {
+            "name": "TEST",
+            "width": 1920,
+            "height": 1024,
+            "fps": 30,
+            "motionDirection": 0,
+            "confidenceOutputEn": false
+        }
+    })";
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->VerifyAndSet( config, errors ) );
+
+    std::string options;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( options ) );
+
+    DataTree dt;
+    ASSERT_EQ( QC_STATUS_OK, dt.Load( options, errors ) );
+
+    std::vector<DataTree> outputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.outputs", outputs ) );
+    ASSERT_EQ( 1U, outputs.size() );
+    EXPECT_EQ( "forwardMotion", outputs[0].Get<std::string>( "name", "" ) );
+
+    std::vector<DataTree> bufferIdMap;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "bufferIdMap", bufferIdMap ) );
+    ASSERT_EQ( 3U, bufferIdMap.size() );
+    EXPECT_EQ( "forwardMotion", bufferIdMap[2].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 2U, bufferIdMap[2].Get<uint32_t>( "id", UINT32_MAX ) );
+}
+
+TEST_F( OpticalFlowConfigTest, Reset_ClearsBuffersWithoutReparsingSchema )
+{
+    std::string config = R"({
+        "static": { "name": "TEST", "width": 1920, "height": 1024, "fps": 30 }
+    })";
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->VerifyAndSet( config, errors ) );
+
+    std::string beforeReset;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( beforeReset ) );
+    DataTree dtBefore;
+    ASSERT_EQ( QC_STATUS_OK, dtBefore.Load( beforeReset, errors ) );
+    std::vector<DataTree> inputsBefore;
+    ASSERT_EQ( QC_STATUS_OK, dtBefore.Get( "buffers.inputs", inputsBefore ) );
+    ASSERT_EQ( 2U, inputsBefore.size() );
+
+    configIfs->Reset();
+
+    std::string afterReset;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( afterReset ) );
+    DataTree dtAfter;
+    ASSERT_EQ( QC_STATUS_OK, dtAfter.Load( afterReset, errors ) );
+
+    std::vector<DataTree> inputsAfter;
+    ASSERT_EQ( QC_STATUS_OK, dtAfter.Get( "buffers.inputs", inputsAfter ) );
+    EXPECT_TRUE( inputsAfter.empty() );
+    std::vector<DataTree> outputsAfter;
+    ASSERT_EQ( QC_STATUS_OK, dtAfter.Get( "buffers.outputs", outputsAfter ) );
+    EXPECT_TRUE( outputsAfter.empty() );
+    std::vector<DataTree> bufferIdMapAfter;
+    ASSERT_EQ( QC_STATUS_OK, dtAfter.Get( "bufferIdMap", bufferIdMapAfter ) );
+    EXPECT_TRUE( bufferIdMapAfter.empty() );
+
+    // Schema portion is untouched by Reset() -- still present and identical.
+    EXPECT_EQ( dtBefore.Get<std::string>( "config.$defs.staticConfig.title", "" ),
+               dtAfter.Get<std::string>( "config.$defs.staticConfig.title", "" ) );
 }
 
 // ============================================================================
