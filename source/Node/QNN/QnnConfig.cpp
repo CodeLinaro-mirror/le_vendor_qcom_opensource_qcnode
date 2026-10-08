@@ -100,6 +100,10 @@ static const std::string QNN_STATIC_CONFIG_SCHEMA = R"json({
           "then": { "properties": {
                     "processorType": { "enum": ["cpu","gpu","htp0","htp1","htp2","htp3"] },
                     "coreIds":       { "items": { "maximum": 3 }, "maxItems": 4 } } } },
+        { "if":   { "properties": { "socId": { "const": 8787 } }, "required": ["socId"] },
+          "then": { "properties": {
+                    "processorType": { "enum": ["cpu","gpu","htp0","htp1"] },
+                    "coreIds":       { "items": { "maximum": 0 }, "maxItems": 1 } } } },
         { "if":   { "properties": { "socId":         { "const": 8797 },
                                     "processorType": { "enum":  ["cpu","gpu"] } },
                     "required": ["socId","processorType"] },
