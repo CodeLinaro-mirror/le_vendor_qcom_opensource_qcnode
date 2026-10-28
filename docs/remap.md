@@ -9,6 +9,10 @@
   - [4.2 API Call Flow](#42-api-call-flow)
   - [4.3 Supported Pipelines](#43-supported-pipelines)
 - [5. References](#5-references)
+- [6. Functional Safety](#6-functional-safety)
+  - [6.1 ASIL](#61-asil)
+  - [6.2 Assumptions of Use (SWAOU)](#62-assumptions-of-use-swaou)
+    - [QCNODE-REMAP-SWAOU-1](#qcnode-remap-swaou-1)
 
 # 1. Remap Overview
 
@@ -305,3 +309,28 @@ The supported remap pipelines for different input/output image format on each pr
 - [gtest_NodeRemap](../tests/unit_test/Node/Remap/gtest_NodeRemap.cpp)
 - [SampleRemap](../tests/sample/source/SampleRemap.cpp)
 - [FastADAS Remap](https://docs.qualcomm.com/bundle/publicresource/topics/80-63309-1/remap.html)
+
+# 6. Functional Safety
+
+This section provides an overview of QCNode Remap usage for functional safety use cases.
+
+## 6.1 ASIL
+
+| Node  | ASIL (or equivalent) | Supported Platforms |
+|-------|----------------------|---------------------|
+| Remap | ASIL B               | SA8797              |
+
+## 6.2 Assumptions of Use (SWAOU)
+
+**SWAOU:** Software Assumption of Use.
+
+### QCNODE-REMAP-SWAOU-1
+
+- **Assumption:**
+  Users **should** calculate the potential DDR memory that may be used according to the width and height of the input image and make sure that sufficient DDR memory is available on the device for the QCNode Remap process.
+
+- **Sample of "How AoU can be met?":**
+  For every remap process, calculate the buffer needed according to the width and height of the input image.
+
+- **SW AoU Rationale:**
+  Prevents resource conflicts that could lead to data corruption or incorrect inference results.
