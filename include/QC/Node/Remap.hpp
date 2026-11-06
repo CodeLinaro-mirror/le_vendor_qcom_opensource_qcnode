@@ -170,9 +170,10 @@ public:
 
     /**
      * @brief Get Configuration Options
-     * @return A reference string to the JSON configuration options.
-     * @note
-     * TODO: Provide a more detailed introduction about the JSON configuration options.
+     * @return A self-describing JSON Schema (Draft 2020-12) describing the full
+     *         configurable surface of the Remap node, plus runtime observations
+     *         (version).  The output is loadable standalone in JSON-Schema tools
+     *         (e.g. JEdison) without any out-of-band documentation.
      */
     virtual QCStatus_e GetOptions( std::string &options );
 
@@ -189,6 +190,8 @@ private:
 private:
     RemapImpl *m_pRemapImpl;
     std::string m_options;
+    DataTree m_optionsTree;
+    bool m_bSchemaLoaded = false;
     uint32_t m_numOfInputs;
 };
 
