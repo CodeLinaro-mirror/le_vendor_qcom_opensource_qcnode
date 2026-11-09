@@ -131,21 +131,31 @@ RemapImpl::Initialize( std::vector<std::reference_wrapper<QCBufferDescriptorBase
                     {
                         uint32_t mapXBufferId =
                                 m_config.params.inputConfigs[inputId].remapTable.mapXBufferId;
+                        uint32_t mapYBufferId =
+                                m_config.params.inputConfigs[inputId].remapTable.mapYBufferId;
+                        if ( ( mapXBufferId >= buffers.size() ) ||
+                             ( mapYBufferId >= buffers.size() ) )
+                        {
+                            QC_ERROR( "mapX/mapY buffer id out of range at inputId = %d", inputId );
+                            status = QC_STATUS_BAD_ARGUMENTS;
+                            break;
+                        }
+
                         QCBufferDescriptorBase_t &mapXBufDesc = buffers[mapXBufferId];
                         pMapXTensorDesc = dynamic_cast<TensorDescriptor_t *>( &mapXBufDesc );
                         if ( nullptr == pMapXTensorDesc )
                         {
                             QC_ERROR( "null mapX buffer!" );
+                            status = QC_STATUS_BAD_ARGUMENTS;
                             break;
                         }
 
-                        uint32_t mapYBufferId =
-                                m_config.params.inputConfigs[inputId].remapTable.mapYBufferId;
                         QCBufferDescriptorBase_t &mapYBufDesc = buffers[mapYBufferId];
                         pMapYTensorDesc = dynamic_cast<TensorDescriptor_t *>( &mapYBufDesc );
                         if ( nullptr == pMapYTensorDesc )
                         {
                             QC_ERROR( "null mapY buffer!" );
+                            status = QC_STATUS_BAD_ARGUMENTS;
                             break;
                         }
                     }

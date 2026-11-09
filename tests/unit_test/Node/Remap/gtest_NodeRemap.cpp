@@ -1188,6 +1188,101 @@ TEST( NodeRemapConfig, GetOptions_SchemaStructure )
     EXPECT_EQ( options, options2 );
 }
 
+/**
+ * @brief Test GetOptions' pipeline-matrix allOf branches narrow
+ * inputs[].inputFormat.enum exactly per docs/remap.md section 4.3
+ * @coverage RemapConfig.cpp GetOptions() — the 12 pipeline-matrix allOf
+ * branches (processorType cpu/gpu/dsp x outputFormat x bEnableNormalize)
+ * @expected For every (processorType, outputFormat, bEnableNormalize)
+ * combination in the Supported pipelines table, the matching allOf branch's
+ * then.properties.inputs.items.properties.inputFormat.enum lists exactly the
+ * inputFormat values the table marks Y for that combination — including the
+ * two "nothing is valid" cells (cpu+bgr, dsp+bgr+norm) being deliberately
+ * empty rather than missing.
+ */
+TEST( NodeRemapConfig, GetOptions_PipelineMatrixAllOf )
+{
+    QC::Logger logger;
+    QC::Node::RemapConfig config( logger, nullptr );
+    std::string options;
+    ASSERT_EQ( QC_STATUS_OK, config.GetOptions( options ) );
+
+    QC::DataTree dt;
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, dt.Load( options, errors ) );
+
+    std::vector<QC::DataTree> allOf;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "config.$defs.staticConfig.allOf", allOf ) );
+
+    struct Case
+    {
+        std::string processorType;   // "cpu", "gpu", or "htp0" (representative of the dsp group)
+        std::string outputFormat;
+        bool normalize;
+        std::vector<std::string> expectedInputFormats;   // order must match the schema literal
+    };
+
+    // Transcribed from docs/remap.md section 4.3 (Supported pipelines table).
+    const std::vector<Case> cases = {
+            { "cpu", "rgb", true, { "uyvy", "nv12" } },
+            { "cpu", "rgb", false, { "uyvy", "rgb", "nv12" } },
+            { "cpu", "bgr", true, {} },
+            { "cpu", "bgr", false, {} },
+            { "gpu", "rgb", true, { "uyvy", "nv12" } },
+            { "gpu", "rgb", false, { "uyvy", "rgb", "nv12" } },
+            { "gpu", "bgr", true, {} },
+            { "gpu", "bgr", false, { "uyvy", "nv12", "nv12_ubwc" } },
+            { "htp0", "rgb", true, { "uyvy" } },
+            { "htp0", "rgb", false, { "uyvy", "rgb" } },
+            { "htp0", "bgr", true, {} },
+            { "htp0", "bgr", false, { "uyvy", "nv12" } },
+    };
+
+    for ( const Case &c : cases )
+    {
+        bool bFound = false;
+        for ( QC::DataTree &branch : allOf )
+        {
+            bool bProcessorMatches = false;
+            if ( branch.Exists( "if.properties.processorType.const" ) )
+            {
+                bProcessorMatches =
+                        ( c.processorType ==
+                          branch.Get<std::string>( "if.properties.processorType.const", "" ) );
+            }
+            else if ( branch.Exists( "if.properties.processorType.enum" ) )
+            {
+                std::vector<std::string> procEnum = branch.Get<std::string>(
+                        "if.properties.processorType.enum", std::vector<std::string>{} );
+                bProcessorMatches = ( procEnum.end() != std::find( procEnum.begin(), procEnum.end(),
+                                                                   c.processorType ) );
+            }
+
+            bool bOutputMatches =
+                    ( c.outputFormat ==
+                      branch.Get<std::string>( "if.properties.outputFormat.const", "" ) );
+
+            bool bNormalizeMatches =
+                    c.normalize ? branch.Exists( "if.properties.bEnableNormalize.const" )
+                                : branch.Exists( "if.not.properties.bEnableNormalize.const" );
+
+            if ( bProcessorMatches && bOutputMatches && bNormalizeMatches )
+            {
+                bFound = true;
+                std::vector<std::string> actualInputFormats = branch.Get<std::string>(
+                        "then.properties.inputs.items.properties.inputFormat.enum",
+                        std::vector<std::string>{} );
+                EXPECT_EQ( c.expectedInputFormats, actualInputFormats )
+                        << "processorType=" << c.processorType << " outputFormat=" << c.outputFormat
+                        << " normalize=" << c.normalize;
+                break;
+            }
+        }
+        EXPECT_TRUE( bFound ) << "No allOf branch found for processorType=" << c.processorType
+                              << " outputFormat=" << c.outputFormat << " normalize=" << c.normalize;
+    }
+}
+
 // ============================================================================
 // STATE MACHINE TESTS
 // Coverage: RemapImpl.cpp - Start(), Stop(), Initialize(), DeInitialize()
@@ -1569,6 +1664,114 @@ TEST( NodeRemap, DeInitializeTwice )
 }
 
 /**
+ * @brief Test that DeInitialize() clears GetOptions()'s buffers/bufferIdMap
+ * without re-parsing the schema.
+ * @coverage RemapConfig::Reset(), wired into Remap::DeInitialize()
+ * @expected Before DeInitialize(): buffers.inputs/outputs and bufferIdMap are
+ * populated. After DeInitialize(): all three are empty (no stale buffers from
+ * the torn-down node), while config.$defs.staticConfig.title is unchanged
+ * (the schema itself was cached once and never re-parsed).
+ */
+TEST( NodeRemap, Reset_ClearsBuffersWithoutReparsingSchema )
+{
+    QC::Node::Remap remap;
+    BufferManager bufMgr( { "MANAGER", QC_NODE_TYPE_FADAS_REMAP, 0 } );
+
+    Remap_Config_t cfg;
+    cfg.numOfInputs = 1;
+    cfg.inputConfigs[0].inputWidth = 64;
+    cfg.inputConfigs[0].inputHeight = 64;
+    cfg.inputConfigs[0].inputFormat = QC_IMAGE_FORMAT_UYVY;
+    cfg.inputConfigs[0].ROI = { 0, 0, 64, 64 };
+    cfg.inputConfigs[0].mapWidth = 64;
+    cfg.inputConfigs[0].mapHeight = 64;
+    cfg.outputWidth = 64;
+    cfg.outputHeight = 64;
+    cfg.outputFormat = QC_IMAGE_FORMAT_RGB888;
+    cfg.processor = QC_PROCESSOR_HTP0;
+    cfg.bEnableUndistortion = false;
+    cfg.bEnableNormalize = false;
+    cfg.coreId = 0;
+
+    DataTree dt;
+    dt.Set<std::string>( "static.name", "Remap" );
+    dt.Set<uint32_t>( "static.id", 0 );
+    SetConfigRemap( &cfg, &dt );
+
+    ImageProps_t imgProp;
+    imgProp.batchSize = 1;
+    imgProp.width = 64;
+    imgProp.height = 64;
+    imgProp.format = QC_IMAGE_FORMAT_UYVY;
+    imgProp.stride[0] = 128;
+    imgProp.actualHeight[0] = 64;
+    imgProp.planeBufSize[0] = 0;
+    imgProp.numPlanes = 1;
+
+    ImageDescriptor_t inputDesc, outputDesc;
+    QCStatus_e ret = bufMgr.Allocate( imgProp, inputDesc );
+    ASSERT_EQ( QC_STATUS_OK, ret );
+
+    imgProp.format = QC_IMAGE_FORMAT_RGB888;
+    imgProp.stride[0] = 192;
+    ret = bufMgr.Allocate( imgProp, outputDesc );
+    ASSERT_EQ( QC_STATUS_OK, ret );
+
+    QCNodeInit_t config;
+    config.buffers.push_back( inputDesc );
+    config.buffers.push_back( outputDesc );
+
+    std::vector<uint32_t> bufferIds = { 0, 1 };
+    dt.Set<uint32_t>( "static.bufferIds", bufferIds );
+    config.config = dt.Dump();
+
+    ret = remap.Initialize( config );
+    ASSERT_EQ( QC_STATUS_OK, ret );
+
+    std::string optionsBefore;
+    ASSERT_EQ( QC_STATUS_OK, remap.GetConfigurationIfs().GetOptions( optionsBefore ) );
+
+    QC::DataTree before;
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, before.Load( optionsBefore, errors ) );
+
+    std::vector<QC::DataTree> inputsBefore, outputsBefore, bufferIdMapBefore;
+    ASSERT_EQ( QC_STATUS_OK, before.Get( "buffers.inputs", inputsBefore ) );
+    ASSERT_EQ( QC_STATUS_OK, before.Get( "buffers.outputs", outputsBefore ) );
+    ASSERT_EQ( QC_STATUS_OK, before.Get( "bufferIdMap", bufferIdMapBefore ) );
+    EXPECT_FALSE( inputsBefore.empty() );
+    EXPECT_FALSE( outputsBefore.empty() );
+    EXPECT_FALSE( bufferIdMapBefore.empty() );
+    const std::string titleBefore =
+            before.Get<std::string>( "config.$defs.staticConfig.title", "" );
+    EXPECT_FALSE( titleBefore.empty() );
+
+    ret = remap.DeInitialize();
+    ASSERT_EQ( QC_STATUS_OK, ret );
+
+    std::string optionsAfter;
+    ASSERT_EQ( QC_STATUS_OK, remap.GetConfigurationIfs().GetOptions( optionsAfter ) );
+
+    QC::DataTree after;
+    ASSERT_EQ( QC_STATUS_OK, after.Load( optionsAfter, errors ) );
+
+    std::vector<QC::DataTree> inputsAfter, outputsAfter, bufferIdMapAfter;
+    (void) after.Get( "buffers.inputs", inputsAfter );
+    (void) after.Get( "buffers.outputs", outputsAfter );
+    (void) after.Get( "bufferIdMap", bufferIdMapAfter );
+    EXPECT_TRUE( inputsAfter.empty() );
+    EXPECT_TRUE( outputsAfter.empty() );
+    EXPECT_TRUE( bufferIdMapAfter.empty() );
+
+    // Schema itself must not have been re-parsed (cached once, same value).
+    EXPECT_EQ( titleBefore, after.Get<std::string>( "config.$defs.staticConfig.title", "" ) );
+
+    // Cleanup
+    bufMgr.Free( inputDesc );
+    bufMgr.Free( outputDesc );
+}
+
+/**
  * @brief Test map dimensions validation
  * Covers: RemapConfig.cpp map width/height parameter parsing
  */
@@ -1721,10 +1924,9 @@ TEST( RemapImpl_NoFixture, Initialize_Undistortion_MapXWrongType_CoversNullMapXB
     // ---- Call Initialize: hits the dynamic_cast for mapX and takes the "nullptr" branch ----
     QCStatus_e status = impl.Initialize( buffers );
 
-    // NOTE: Your current implementation logs + break; but does not set status on this error,
-    // so Initialize() may still return OK. If you later set BAD_ARGUMENTS in that branch,
-    // change this to EXPECT_EQ(QC_STATUS_BAD_ARGUMENTS, status).
-    EXPECT_EQ( QC_STATUS_OK, status );
+    // RemapImpl::Initialize sets status = QC_STATUS_BAD_ARGUMENTS before breaking out of the
+    // nullptr-mapX branch, so Initialize() correctly reports failure rather than QC_STATUS_OK.
+    EXPECT_EQ( QC_STATUS_BAD_ARGUMENTS, status );
 
     (void) mgr.Free( imgX );
     (void) mgr.Free( imgY );
@@ -1799,10 +2001,132 @@ TEST( RemapImpl_NoFixture, Initialize_Undistortion_MapYWrongType_CoversNullMapYB
     // ---- Call Initialize: hits dynamic_cast for mapY and takes the "nullptr" branch ----
     QCStatus_e status = impl.Initialize( buffers );
 
-    EXPECT_EQ( QC_STATUS_OK, status );
+    // RemapImpl::Initialize sets status = QC_STATUS_BAD_ARGUMENTS before breaking out of the
+    // nullptr-mapY branch, so Initialize() correctly reports failure rather than QC_STATUS_OK.
+    EXPECT_EQ( QC_STATUS_BAD_ARGUMENTS, status );
 
     (void) mgr.Free( mapX );
     (void) mgr.Free( imgY );
+}
+
+/**
+ * @brief mapXBufferId left at ParseStaticConfig's default (UINT32_MAX, used when the field
+ * is omitted from the config) must fail Initialize() cleanly instead of indexing buffers[]
+ * out of bounds.
+ * @coverage RemapImpl.cpp Initialize() — mapX/mapY bounds check before buffers[] indexing
+ * @expected QC_STATUS_BAD_ARGUMENTS, not a crash/UB from buffers[UINT32_MAX]
+ */
+TEST( RemapImpl_NoFixture, Initialize_Undistortion_MapXBufferIdDefaultOmitted_ReturnsBadArguments )
+{
+    QCNodeID nodeId{};
+    Logger logger{};
+    RemapImpl impl( nodeId, logger );
+
+    auto &cfg = impl.GetConifg();
+
+    cfg.params.processor = QC_PROCESSOR_CPU;
+    cfg.params.coreId = 0;
+
+    cfg.params.bEnableUndistortion = true;
+    cfg.params.bEnableNormalize = false;
+
+    cfg.params.numOfInputs = 1;
+
+    cfg.params.inputConfigs[0].inputFormat = QC_IMAGE_FORMAT_RGB888;
+    cfg.params.inputConfigs[0].inputWidth = 64;
+    cfg.params.inputConfigs[0].inputHeight = 64;
+    cfg.params.inputConfigs[0].ROI = { 0, 0, 32, 32 };
+
+    cfg.params.inputConfigs[0].mapWidth = 32;
+    cfg.params.inputConfigs[0].mapHeight = 32;
+
+    // Matches ParseStaticConfig's default when mapXBufferId/mapYBufferId are omitted from
+    // the config (idt.Get<uint32_t>("mapXBufferId", UINT32_MAX)).
+    cfg.params.inputConfigs[0].remapTable.mapXBufferId = UINT32_MAX;
+    cfg.params.inputConfigs[0].remapTable.mapYBufferId = UINT32_MAX;
+
+    cfg.params.outputWidth = 32;
+    cfg.params.outputHeight = 32;
+    cfg.params.outputFormat = QC_IMAGE_FORMAT_RGB888;
+
+    cfg.params.cpuThreadsAffinity = GetSafeCpuThreadsAffinity();
+
+    cfg.bufferIds.clear();
+
+    // A single real buffer is enough: mapXBufferId == UINT32_MAX is always >= buffers.size(),
+    // so the bounds check must reject before either map buffer is ever indexed/dynamic_cast.
+    BufferManager mgr( { "MANAGER", QC_NODE_TYPE_FADAS_REMAP, 0 } );
+    TensorDescriptor_t onlyBuffer{};
+    ASSERT_EQ( QC_STATUS_OK,
+               mgr.Allocate( TensorProps_t{ QC_TENSOR_TYPE_FLOAT_32, { 64, 64 } }, onlyBuffer ) );
+
+    std::vector<std::reference_wrapper<QCBufferDescriptorBase>> buffers;
+    buffers.emplace_back( static_cast<QCBufferDescriptorBase &>( onlyBuffer ) );
+
+    QCStatus_e status = impl.Initialize( buffers );
+
+    EXPECT_EQ( QC_STATUS_BAD_ARGUMENTS, status );
+
+    (void) mgr.Free( onlyBuffer );
+}
+
+/**
+ * @brief mapXBufferId/mapYBufferId explicitly set in-range of uint32_t but >= buffers.size()
+ * must fail Initialize() cleanly instead of indexing buffers[] out of bounds.
+ * @coverage RemapImpl.cpp Initialize() — mapX/mapY bounds check before buffers[] indexing
+ * @expected QC_STATUS_BAD_ARGUMENTS, not a crash/UB from buffers[outOfRangeId]
+ */
+TEST( RemapImpl_NoFixture, Initialize_Undistortion_MapBufferIdOutOfRange_ReturnsBadArguments )
+{
+    QCNodeID nodeId{};
+    Logger logger{};
+    RemapImpl impl( nodeId, logger );
+
+    auto &cfg = impl.GetConifg();
+
+    cfg.params.processor = QC_PROCESSOR_CPU;
+    cfg.params.coreId = 0;
+
+    cfg.params.bEnableUndistortion = true;
+    cfg.params.bEnableNormalize = false;
+
+    cfg.params.numOfInputs = 1;
+
+    cfg.params.inputConfigs[0].inputFormat = QC_IMAGE_FORMAT_RGB888;
+    cfg.params.inputConfigs[0].inputWidth = 64;
+    cfg.params.inputConfigs[0].inputHeight = 64;
+    cfg.params.inputConfigs[0].ROI = { 0, 0, 32, 32 };
+
+    cfg.params.inputConfigs[0].mapWidth = 32;
+    cfg.params.inputConfigs[0].mapHeight = 32;
+
+    // Neither 0 (UINT32_MAX) nor realistic — a small but still out-of-range id, to cover the
+    // bounds check independently of the UINT32_MAX "omitted" sentinel.
+    cfg.params.inputConfigs[0].remapTable.mapXBufferId = 5;
+    cfg.params.inputConfigs[0].remapTable.mapYBufferId = 6;
+
+    cfg.params.outputWidth = 32;
+    cfg.params.outputHeight = 32;
+    cfg.params.outputFormat = QC_IMAGE_FORMAT_RGB888;
+
+    cfg.params.cpuThreadsAffinity = GetSafeCpuThreadsAffinity();
+
+    cfg.bufferIds.clear();
+
+    BufferManager mgr( { "MANAGER", QC_NODE_TYPE_FADAS_REMAP, 0 } );
+    TensorDescriptor_t onlyBuffer{};
+    ASSERT_EQ( QC_STATUS_OK,
+               mgr.Allocate( TensorProps_t{ QC_TENSOR_TYPE_FLOAT_32, { 64, 64 } }, onlyBuffer ) );
+
+    // buffers.size() == 1; mapXBufferId=5 and mapYBufferId=6 are both out of range.
+    std::vector<std::reference_wrapper<QCBufferDescriptorBase>> buffers;
+    buffers.emplace_back( static_cast<QCBufferDescriptorBase &>( onlyBuffer ) );
+
+    QCStatus_e status = impl.Initialize( buffers );
+
+    EXPECT_EQ( QC_STATUS_BAD_ARGUMENTS, status );
+
+    (void) mgr.Free( onlyBuffer );
 }
 
 // ============================================================================

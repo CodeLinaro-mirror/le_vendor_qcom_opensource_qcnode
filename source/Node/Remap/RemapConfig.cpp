@@ -17,6 +17,14 @@
 //   - config.properties.static.$ref → "#/$defs/staticConfig"
 //   - Per-SOC constraints (processorType enum, coreId bounds) expressed via
 //     allOf if/then branches keyed on socId.
+//   - Building a valid "inputs" entry is not independent of the rest of the
+//     config: each input's inputFormat is only legal for certain
+//     outputFormat/processorType/bEnableNormalize combinations, so a caller
+//     must pick inputFormat only after the output side is already decided.
+//     The 12 allOf if/then branches below narrow inputs[].inputFormat.enum
+//     accordingly, keyed on processorType (cpu, gpu, and htp0-3 as one dsp
+//     group) x outputFormat x bEnableNormalize. Transcribed directly from
+//     docs/remap.md section 4.3 (Supported pipelines table).
 //   - Remap has no dynamic config — VerifyAndSet only looks up "static"
 //     (a "dynamic"-only config falls through to QC_STATUS_OUT_OF_BOUND, see
 //     VerifyAndSet below) — so only staticConfig is defined here.
@@ -24,6 +32,17 @@
 //     schema consumers but are NOT independently enforced by
 //     VerifyStaticConfig below — these are schema-only discriminators, not
 //     fields VerifyAndSet rejects a config for omitting or mismatching.
+//   - RSub/RMul/RAdd/.../BAdd and mapXBufferId/mapYBufferId are NOT declared
+//     required even when bEnableNormalize/bEnableUndistortion is true —
+//     ParseStaticConfig silently defaults any of them that are missing
+//     (sub=0/mul=1/add=0, i.e. a no-op normalize; UINT32_MAX for the map
+//     buffer ids) rather than rejecting the config, matching docs/remap.md's
+//     Required:false for all of these fields. The two groups differ past
+//     that point, though: a missing normalize param is genuinely harmless
+//     (no-op), but a missing/UINT32_MAX map buffer id is not — with
+//     bEnableUndistortion true, RemapImpl::Initialize bounds-checks
+//     mapXBufferId/mapYBufferId against buffers.size() before indexing and
+//     fails with BAD_ARGUMENTS rather than omission being silently fine.
 
 static const std::string REMAP_STATIC_CONFIG_SCHEMA = R"json({
     "type": "object",
@@ -31,8 +50,8 @@ static const std::string REMAP_STATIC_CONFIG_SCHEMA = R"json({
     "required": ["schemaVersion", "type", "name", "id", "socId"],
     "additionalProperties": false,
     "properties": {
-        "name":          { "type": "string",
-                           "description": "Node unique name." },
+        "name":          { "type": "string", "minLength": 1,
+                           "description": "Node unique name. Required by NodeConfigBase::VerifyAndSet (not by this node's own VerifyStaticConfig) to initialise the logger on the first call." },
         "type":          { "type": "string", "const": "Remap",
                            "description": "Node type identifier. Always \"Remap\" for the Remap node." },
         "id":            { "type": "integer", "minimum": 0, "maximum": 255,
@@ -58,18 +77,18 @@ static const std::string REMAP_STATIC_CONFIG_SCHEMA = R"json({
         "outputFormat":  { "type": "string", "enum": ["rgb","bgr"], "default": "rgb",
                            "description": "Output pixel format." },
         "bEnableUndistortion": { "type": "boolean", "default": false,
-                                 "description": "Enable geometric undistortion using pre-baked X/Y float maps. When true, each input entry must supply mapXBufferId and mapYBufferId." },
+                                 "description": "Enable geometric undistortion using pre-baked X/Y float maps. When true, each input entry must resolve to a valid mapXBufferId/mapYBufferId; ParseStaticConfig defaults a missing one to UINT32_MAX rather than rejecting the config, but RemapImpl::Initialize then fails with BAD_ARGUMENTS for that input (invalid/out-of-range buffer id, or id >= buffers.size())." },
         "bEnableNormalize":    { "type": "boolean", "default": false,
-                                 "description": "Enable per-channel linear normalisation: out = (in - sub) * mul + add. When true, RSub/RMul/RAdd/GSub/GMul/GAdd/BSub/BMul/BAdd must be provided." },
-        "RSub": { "type": "number", "description": "R-channel subtract value. Required when bEnableNormalize is true." },
-        "RMul": { "type": "number", "description": "R-channel multiply value. Required when bEnableNormalize is true." },
-        "RAdd": { "type": "number", "description": "R-channel add value. Required when bEnableNormalize is true." },
-        "GSub": { "type": "number", "description": "G-channel subtract value. Required when bEnableNormalize is true." },
-        "GMul": { "type": "number", "description": "G-channel multiply value. Required when bEnableNormalize is true." },
-        "GAdd": { "type": "number", "description": "G-channel add value. Required when bEnableNormalize is true." },
-        "BSub": { "type": "number", "description": "B-channel subtract value. Required when bEnableNormalize is true." },
-        "BMul": { "type": "number", "description": "B-channel multiply value. Required when bEnableNormalize is true." },
-        "BAdd": { "type": "number", "description": "B-channel add value. Required when bEnableNormalize is true." },
+                                 "description": "Enable per-channel linear normalisation: out = (in - sub) * mul + add. RSub/RMul/RAdd/GSub/GMul/GAdd/BSub/BMul/BAdd are optional even when this is true; ParseStaticConfig defaults any missing one to sub=0/mul=1/add=0 (a no-op) rather than rejecting the config." },
+        "RSub": { "type": "number", "description": "R-channel subtract value. Optional; defaults to 0.0 when omitted." },
+        "RMul": { "type": "number", "description": "R-channel multiply value. Optional; defaults to 1.0 when omitted." },
+        "RAdd": { "type": "number", "description": "R-channel add value. Optional; defaults to 0.0 when omitted." },
+        "GSub": { "type": "number", "description": "G-channel subtract value. Optional; defaults to 0.0 when omitted." },
+        "GMul": { "type": "number", "description": "G-channel multiply value. Optional; defaults to 1.0 when omitted." },
+        "GAdd": { "type": "number", "description": "G-channel add value. Optional; defaults to 0.0 when omitted." },
+        "BSub": { "type": "number", "description": "B-channel subtract value. Optional; defaults to 0.0 when omitted." },
+        "BMul": { "type": "number", "description": "B-channel multiply value. Optional; defaults to 1.0 when omitted." },
+        "BAdd": { "type": "number", "description": "B-channel add value. Optional; defaults to 0.0 when omitted." },
         "cpuThreadsAffinity": {
             "type": "array",
             "minItems": 1,
@@ -107,10 +126,14 @@ static const std::string REMAP_STATIC_CONFIG_SCHEMA = R"json({
                                       "description": "ROI width. Must equal mapWidth." },
                     "roiHeight":    { "type": "integer", "minimum": 1,
                                       "description": "ROI height. Must equal mapHeight." },
-                    "mapXBufferId": { "type": "integer", "minimum": 0, "maximum": 65535,
-                                      "description": "Buffer ID for the X-direction float32 map. Required when bEnableUndistortion is true." },
-                    "mapYBufferId": { "type": "integer", "minimum": 0, "maximum": 65535,
-                                      "description": "Buffer ID for the Y-direction float32 map. Required when bEnableUndistortion is true." }
+                    "mapXBufferId": { "type": "integer",
+                                      "anyOf": [ { "minimum": 0, "maximum": 65535 },
+                                                 { "const": 4294967295 } ],
+                                      "description": "Buffer ID for the X-direction float32 map. Schema-optional (ParseStaticConfig defaults a missing field to 4294967295/UINT32_MAX rather than rejecting the config) — but if omitted while bEnableUndistortion is true, RemapImpl::Initialize fails with BAD_ARGUMENTS for that input, since UINT32_MAX is always out of range for buffers[]. Not optional in practice when undistortion is enabled." },
+                    "mapYBufferId": { "type": "integer",
+                                      "anyOf": [ { "minimum": 0, "maximum": 65535 },
+                                                 { "const": 4294967295 } ],
+                                      "description": "Buffer ID for the Y-direction float32 map. Schema-optional (ParseStaticConfig defaults a missing field to 4294967295/UINT32_MAX rather than rejecting the config) — but if omitted while bEnableUndistortion is true, RemapImpl::Initialize fails with BAD_ARGUMENTS for that input, since UINT32_MAX is always out of range for buffers[]. Not optional in practice when undistortion is enabled." }
                 }
             }
         },
@@ -127,21 +150,96 @@ static const std::string REMAP_STATIC_CONFIG_SCHEMA = R"json({
     },
     "allOf": [
         {
-            "if":   { "properties": { "bEnableNormalize": { "const": true } },
-                      "required": ["bEnableNormalize"] },
-            "then": { "required": ["RSub","RMul","RAdd","GSub","GMul","GAdd","BSub","BMul","BAdd"] }
-        },
-        {
             "if":   { "properties": { "processorType": { "const": "cpu" } },
                       "required": ["processorType"] },
             "then": { "required": ["cpuThreadsAffinity"] }
         },
-        {
-            "if":   { "properties": { "bEnableUndistortion": { "const": true } },
-                      "required": ["bEnableUndistortion"] },
-            "then": { "properties": { "inputs": { "items": {
-                      "required": ["mapXBufferId","mapYBufferId"] } } } }
-        },
+
+        { "if":   { "properties": { "processorType": { "const": "cpu" },
+                                    "outputFormat":  { "const": "rgb" },
+                                    "bEnableNormalize": { "const": true } },
+                    "required": ["processorType","outputFormat","bEnableNormalize"] },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": ["uyvy","nv12"] } } } } },
+                    "description": "Pipeline support matrix (this allOf branch and the 11 that follow): constrains which inputFormat values are legal for each entry in \"inputs\" given the processorType/outputFormat/bEnableNormalize already chosen for this config — build inputs[] entries using only the inputFormat values the matching branch here allows for those output settings. Transcribed directly from docs/remap.md section 4.3 (Supported pipelines table)." } },
+        { "if":   { "properties": { "processorType": { "const": "cpu" },
+                                    "outputFormat":  { "const": "rgb" } },
+                    "required": ["processorType","outputFormat"],
+                    "not": { "properties": { "bEnableNormalize": { "const": true } },
+                             "required": ["bEnableNormalize"] } },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": ["uyvy","rgb","nv12"] } } } } } } },
+        { "if":   { "properties": { "processorType": { "const": "cpu" },
+                                    "outputFormat":  { "const": "bgr" },
+                                    "bEnableNormalize": { "const": true } },
+                    "required": ["processorType","outputFormat","bEnableNormalize"] },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": [],
+                                     "description": "No inputFormat supports cpu + bgr + normalize per docs/remap.md — deliberately empty, not an omission." } } } } } } },
+        { "if":   { "properties": { "processorType": { "const": "cpu" },
+                                    "outputFormat":  { "const": "bgr" } },
+                    "required": ["processorType","outputFormat"],
+                    "not": { "properties": { "bEnableNormalize": { "const": true } },
+                             "required": ["bEnableNormalize"] } },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": [],
+                                     "description": "docs/remap.md lists no inputFormat as cpu+bgr-supported (UYVY->BGR and NV12_UBWC->BGR are both CPU=N) — deliberately empty, not an omission." } } } } } } },
+
+        { "if":   { "properties": { "processorType": { "const": "gpu" },
+                                    "outputFormat":  { "const": "rgb" },
+                                    "bEnableNormalize": { "const": true } },
+                    "required": ["processorType","outputFormat","bEnableNormalize"] },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": ["uyvy","nv12"] } } } } } } },
+        { "if":   { "properties": { "processorType": { "const": "gpu" },
+                                    "outputFormat":  { "const": "rgb" } },
+                    "required": ["processorType","outputFormat"],
+                    "not": { "properties": { "bEnableNormalize": { "const": true } },
+                             "required": ["bEnableNormalize"] } },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": ["uyvy","rgb","nv12"] } } } } } } },
+        { "if":   { "properties": { "processorType": { "const": "gpu" },
+                                    "outputFormat":  { "const": "bgr" },
+                                    "bEnableNormalize": { "const": true } },
+                    "required": ["processorType","outputFormat","bEnableNormalize"] },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": [],
+                                     "description": "No inputFormat supports gpu + bgr + normalize per docs/remap.md — deliberately empty, not an omission." } } } } } } },
+        { "if":   { "properties": { "processorType": { "const": "gpu" },
+                                    "outputFormat":  { "const": "bgr" } },
+                    "required": ["processorType","outputFormat"],
+                    "not": { "properties": { "bEnableNormalize": { "const": true } },
+                             "required": ["bEnableNormalize"] } },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": ["uyvy","nv12","nv12_ubwc"] } } } } } } },
+
+        { "if":   { "properties": { "processorType": { "enum": ["htp0","htp1","htp2","htp3"] },
+                                    "outputFormat":  { "const": "rgb" },
+                                    "bEnableNormalize": { "const": true } },
+                    "required": ["processorType","outputFormat","bEnableNormalize"] },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": ["uyvy"] } } } } } } },
+        { "if":   { "properties": { "processorType": { "enum": ["htp0","htp1","htp2","htp3"] },
+                                    "outputFormat":  { "const": "rgb" } },
+                    "required": ["processorType","outputFormat"],
+                    "not": { "properties": { "bEnableNormalize": { "const": true } },
+                             "required": ["bEnableNormalize"] } },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": ["uyvy","rgb"] } } } } } } },
+        { "if":   { "properties": { "processorType": { "enum": ["htp0","htp1","htp2","htp3"] },
+                                    "outputFormat":  { "const": "bgr" },
+                                    "bEnableNormalize": { "const": true } },
+                    "required": ["processorType","outputFormat","bEnableNormalize"] },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": [],
+                                     "description": "No inputFormat supports dsp + bgr + normalize per docs/remap.md — deliberately empty, not an omission." } } } } } } },
+        { "if":   { "properties": { "processorType": { "enum": ["htp0","htp1","htp2","htp3"] },
+                                    "outputFormat":  { "const": "bgr" } },
+                    "required": ["processorType","outputFormat"],
+                    "not": { "properties": { "bEnableNormalize": { "const": true } },
+                             "required": ["bEnableNormalize"] } },
+          "then": { "properties": { "inputs": { "items": { "properties": {
+                    "inputFormat": { "enum": ["uyvy","nv12"] } } } } } } },
 
         { "if":   { "properties": { "socId": { "const": 8797 } }, "required": ["socId"] },
           "then": { "properties": {
@@ -665,6 +763,16 @@ QCStatus_e RemapConfig::GetOptions( std::string &options )
 const QCNodeConfigBase_t &RemapConfig::Get()
 {
     return m_pRemapImpl->GetConifg();
+}
+
+void RemapConfig::Reset()
+{
+    if ( nullptr != m_pRemapImpl )
+    {
+        RemapImplConfig_t &config = m_pRemapImpl->GetConifg();
+        config.inputs.clear();
+        config.outputs.clear();
+    }
 }
 
 }   // namespace Node

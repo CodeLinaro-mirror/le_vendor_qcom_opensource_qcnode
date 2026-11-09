@@ -183,6 +183,9 @@ public:
      */
     virtual const QCNodeConfigBase_t &Get();
 
+    /** @brief Clear inputs/outputs on DeInitialize() so GetOptions() stops reporting stale buffers. */
+    void Reset();
+
 private:
     QCStatus_e VerifyStaticConfig( DataTree &dt, std::string &errors );
     QCStatus_e ParseStaticConfig( DataTree &dt, std::string &errors );
