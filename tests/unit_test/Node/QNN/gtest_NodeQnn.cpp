@@ -745,6 +745,10 @@ TEST_F( QnnTest, GetOptions )
         constexpr uint32_t kExpectedCoreMax = 3U;
         constexpr uint32_t kExpectedCoreCount = 4U;
         std::vector<std::string> kExpectedProcs = { "cpu", "gpu", "htp0", "htp1", "htp2", "htp3" };
+#elif ( QC_TARGET_SOC == 8787 )
+        constexpr uint32_t kExpectedCoreMax = 0U;
+        constexpr uint32_t kExpectedCoreCount = 1U;
+        std::vector<std::string> kExpectedProcs = { "cpu", "gpu", "htp0", "htp1" };
 #else
         constexpr uint32_t kExpectedCoreMax = 0U;
         constexpr uint32_t kExpectedCoreCount = 1U;
