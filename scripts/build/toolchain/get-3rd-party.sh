@@ -29,6 +29,8 @@ qcdownload() {
         echo "Failed to download $file"
         exit -1
       fi
+      echo "Retry $counter/10 for $file failed, waiting ${RETRY_WAIT_SECONDS:-10}s before next attempt..."
+      sleep "${RETRY_WAIT_SECONDS:-10}"
       ((counter++))
     done
   else
