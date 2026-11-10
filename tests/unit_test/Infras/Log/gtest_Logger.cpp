@@ -381,13 +381,15 @@ TEST( Logger, RuntimeControlAndRegistry )
     ASSERT_EQ( QC_STATUS_OK, registry.GetNumber( count ) );
     ASSERT_EQ( QC_STATUS_OK,
                loggerA.Init( "LOGGER_RUNTIME_A", LOGGER_LEVEL_ERROR, LOGGER_BACKEND_STDOUT ) );
-    ASSERT_EQ( QC_STATUS_OK, loggerB.Init( "LOGGER_RUNTIME_B", LOGGER_LEVEL_INFO, LOGGER_BACKEND_STDOUT ) );
+    ASSERT_EQ( QC_STATUS_OK,
+               loggerB.Init( "LOGGER_RUNTIME_B", LOGGER_LEVEL_INFO, LOGGER_BACKEND_STDOUT ) );
 
     ASSERT_EQ( QC_STATUS_OK, registry.GetNumber( count ) );
     ASSERT_GE( count, 2U );
-    ASSERT_EQ( QC_STATUS_NO_RESOURCE, registry.GetLogger( nullptr, 0U ) );
+    ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS, registry.GetLogger( nullptr, 0U ) );
     ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS, registry.GetLogger( nullptr, count ) );
     std::vector<QCLoggerRegistry::LoggerName_t> names( count );
+    ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS, registry.GetLogger( names.data(), 0U ) );
     ASSERT_EQ( QC_STATUS_OK, registry.GetLogger( names.data(), count ) );
     ASSERT_NE( std::find_if( names.begin(), names.end(),
                              []( const auto &name ) {
@@ -499,7 +501,8 @@ TEST( Logger, BackendSelectionAndLogGuards )
 
     unsetenv( "LOGGER_BACKEND_QC_LOG_LEVEL" );
     setenv( "QC_LOG_LEVEL", "DEBUG", 1 );
-    ASSERT_EQ( QC_STATUS_OK, userLogger.Init( "LOGGER_BACKEND", LOGGER_LEVEL_ERROR, LOGGER_BACKEND_USER ) );
+    ASSERT_EQ( QC_STATUS_OK,
+               userLogger.Init( "LOGGER_BACKEND", LOGGER_LEVEL_ERROR, LOGGER_BACKEND_USER ) );
     ASSERT_EQ( LOGGER_LEVEL_DEBUG, userLogger.GetLevel() );
 
     userLogger.Log( LOGGER_LEVEL_DEBUG, "backend user message" );
