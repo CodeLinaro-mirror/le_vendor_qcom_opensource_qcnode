@@ -11,6 +11,8 @@
 #include <vector>
 
 #define LOGGER_UNIT_TEST
+#include "LoggerBackendStdout.hpp"
+#include "LoggerBackendSysLog.hpp"
 #include "MockCLib.hpp"
 #include "QC/Infras/Log/Logger.hpp"
 #include "QC/Infras/Log/LoggerUser.hpp"
@@ -381,7 +383,8 @@ TEST( Logger, RuntimeControlAndRegistry )
     ASSERT_EQ( QC_STATUS_OK, registry.GetNumber( count ) );
     ASSERT_EQ( QC_STATUS_OK,
                loggerA.Init( "LOGGER_RUNTIME_A", LOGGER_LEVEL_ERROR, LOGGER_BACKEND_STDOUT ) );
-    ASSERT_EQ( QC_STATUS_OK, loggerB.Init( "LOGGER_RUNTIME_B", LOGGER_LEVEL_INFO, LOGGER_BACKEND_STDOUT ) );
+    ASSERT_EQ( QC_STATUS_OK,
+               loggerB.Init( "LOGGER_RUNTIME_B", LOGGER_LEVEL_INFO, LOGGER_BACKEND_STDOUT ) );
 
     ASSERT_EQ( QC_STATUS_OK, registry.GetNumber( count ) );
     ASSERT_GE( count, 2U );
@@ -499,7 +502,8 @@ TEST( Logger, BackendSelectionAndLogGuards )
 
     unsetenv( "LOGGER_BACKEND_QC_LOG_LEVEL" );
     setenv( "QC_LOG_LEVEL", "DEBUG", 1 );
-    ASSERT_EQ( QC_STATUS_OK, userLogger.Init( "LOGGER_BACKEND", LOGGER_LEVEL_ERROR, LOGGER_BACKEND_USER ) );
+    ASSERT_EQ( QC_STATUS_OK,
+               userLogger.Init( "LOGGER_BACKEND", LOGGER_LEVEL_ERROR, LOGGER_BACKEND_USER ) );
     ASSERT_EQ( LOGGER_LEVEL_DEBUG, userLogger.GetLevel() );
 
     userLogger.Log( LOGGER_LEVEL_DEBUG, "backend user message" );
@@ -529,6 +533,82 @@ TEST( Logger, BackendSelectionAndLogGuards )
     ASSERT_EQ( QC_STATUS_OK, syslogLogger.Deinit() );
 
     unsetenv( "QC_LOG_LEVEL" );
+}
+
+TEST( Logger, BackendValidationAndFormatting )
+{
+    LoggerBackendStdout stdoutBackend;
+    ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS, stdoutBackend.Init( nullptr, LOGGER_LEVEL_INFO ) );
+    ASSERT_EQ( QC_STATUS_OK, stdoutBackend.Init( "DIRECT_STDOUT", LOGGER_LEVEL_INFO ) );
+
+    testing::internal::CaptureStdout();
+    TestBackendLog( stdoutBackend, LOGGER_LEVEL_INFO, nullptr );
+    ASSERT_EQ( std::string( "" ), testing::internal::GetCapturedStdout() );
+
+    testing::internal::CaptureStdout();
+    TestBackendLog( stdoutBackend, LOGGER_LEVEL_INFO, "" );
+    ASSERT_EQ( std::string( "DIRECT_STDOUT: \n" ), testing::internal::GetCapturedStdout() );
+    ASSERT_EQ( QC_STATUS_OK, stdoutBackend.Deinit() );
+
+#if defined( __linux__ )
+    LoggerBackendSysLog syslogBackend;
+    ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS, syslogBackend.Init( nullptr, LOGGER_LEVEL_INFO ) );
+    ASSERT_EQ( QC_STATUS_OK, syslogBackend.Init( "DIRECT_SYSLOG", LOGGER_LEVEL_INFO ) );
+
+    TestBackendLog( syslogBackend, LOGGER_LEVEL_INFO, nullptr );
+    TestBackendLog( syslogBackend, static_cast<Logger_Level_e>( -1 ), "invalid low level" );
+    TestBackendLog( syslogBackend, LOGGER_LEVEL_MAX, "invalid high level" );
+
+    const std::string oversizedFormat( 1024U, 'x' );
+    testing::internal::CaptureStderr();
+    TestBackendLog( syslogBackend, LOGGER_LEVEL_ERROR, oversizedFormat.c_str() );
+    const std::string stderrOutput = testing::internal::GetCapturedStderr();
+    ASSERT_NE( std::string::npos, stderrOutput.find( "logger buffer overflow error" ) );
+    ASSERT_EQ( QC_STATUS_OK, syslogBackend.Deinit() );
+#endif
+}
+
+TEST( Logger, AllocationFailureAndDefaultBackend )
+{
+    Logger logger;
+
+    MockC_MallocCtrlSizeAndCount( sizeof( LoggerBackendStdout ), 1 );
+    ASSERT_EQ( QC_STATUS_NOMEM,
+               logger.Init( "LOGGER_ALLOC_FAIL", LOGGER_LEVEL_INFO, LOGGER_BACKEND_STDOUT ) );
+    MockC_ClearAll();
+
+    ASSERT_EQ( QC_STATUS_OK,
+               logger.Init( "LOGGER_SWITCH_FAIL", LOGGER_LEVEL_INFO, LOGGER_BACKEND_STDOUT ) );
+    MockC_MallocCtrlSizeAndCount( sizeof( LoggerBackendSysLog ), 1 );
+    ASSERT_EQ( QC_STATUS_NOMEM, logger.SwitchBackend( LOGGER_BACKEND_SYSLOG ) );
+    MockC_ClearAll();
+
+    ASSERT_EQ( QC_STATUS_OK, Logger::SetDefaultBackend( LOGGER_BACKEND_STDOUT ) );
+    ASSERT_EQ( QC_STATUS_OK, logger.SwitchBackend( LOGGER_BACKEND_DEFAULT ) );
+    ASSERT_EQ( QC_STATUS_OK, logger.Deinit() );
+
+    ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS,
+               logger.Init( "LOGGER_INVALID_NEGATIVE_BACKEND", LOGGER_LEVEL_INFO,
+                            static_cast<LoggerBackend_e>( -1 ) ) );
+}
+
+TEST( Logger, RegistryInvalidInputsAndLongDuplicate )
+{
+    QCLoggerRegistry &registry = QCLoggerRegistry::Instance();
+    Logger unregistered;
+
+    ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS, registry.Register( nullptr ) );
+    ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS, registry.Unregister( nullptr ) );
+    ASSERT_EQ( QC_STATUS_OUT_OF_BOUND, registry.Unregister( &unregistered ) );
+
+    const std::string maximumName( LOGGER_NAME_MAX, 'N' );
+    Logger original;
+    Logger duplicate;
+    ASSERT_EQ( QC_STATUS_OK,
+               original.Init( maximumName.c_str(), LOGGER_LEVEL_INFO, LOGGER_BACKEND_STDOUT ) );
+    ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS,
+               duplicate.Init( maximumName.c_str(), LOGGER_LEVEL_INFO, LOGGER_BACKEND_STDOUT ) );
+    ASSERT_EQ( QC_STATUS_OK, original.Deinit() );
 }
 
 #ifndef GTEST_QCNODE
