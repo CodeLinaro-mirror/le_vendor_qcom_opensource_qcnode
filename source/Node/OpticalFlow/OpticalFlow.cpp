@@ -8,6 +8,149 @@
 #include "svBuffer.h"
 #include <unistd.h>
 
+// JSON Schema (Draft 2020-12) bodies, embedded as raw strings.
+// The full GetOptions() output structure:
+//   version      — QCNODE_OFL_VERSION packed integer (compile-time)
+//   config       — self-contained Draft 2020-12 schema with $defs so the
+//                  user can paste `config` into JEdison standalone.
+//   buffers      — inputs/outputs descriptors, derived from the already-
+//                  parsed static config (OpticalFlow_Config_t).
+//   bufferIdMap  — logical buffer name -> globalBufferId mapping, taken
+//                  from OpticalFlow_Config_t::bufferMap (fixed IDs; there
+//                  is no JSON key to override them today).
+//
+// Design notes:
+//   - config.$defs carries staticConfig and schemaVersion.
+//   - config.properties.static.$ref → "#/$defs/staticConfig"
+//   - Optical Flow has no SOC-specific gating (no processorType/coreId
+//     fields) — every field is independently range/enum validated with no
+//     cross-field conditional requirements, so no allOf is needed.
+//   - ApplyDynamicConfig() is currently a TBD stub (accepts any "dynamic"
+//     JSON, does nothing) — no dynamicConfig $defs entry is advertised
+//     here until it actually does something; the schema should describe
+//     real, working config, not planned config.
+//   - globalMotionDetailThreshold exists on OpticalFlow_Config_t but is
+//     never read from JSON in VerifyStaticConfig/ParseStaticConfig (always
+//     stays at its 0.66f default) — omitted from the schema since it is
+//     not actually part of the configurable surface.
+//   - "name" is required: NodeConfigBase::VerifyAndSet (the shared base
+//     class, not this node's own VerifyStaticConfig) rejects a config with
+//     an empty/missing static.name on the first call, since it is needed
+//     to initialise the logger. "id"/"schemaVersion" have no such
+//     enforcement anywhere (base class or node-specific) and are left
+//     optional. ParseStaticConfig's actual id default is UINT8_MAX, not
+//     the 0 this node's own VerifyAndSet doc comment claims — a
+//     pre-existing discrepancy, not something introduced here; id is
+//     never read anywhere else in this file beyond being stored on
+//     nodeId, so the mismatch has no functional effect.
+
+static const std::string OPTICALFLOW_STATIC_CONFIG_SCHEMA = R"json({
+    "type": "object",
+    "title": "Optical Flow Static Config",
+    "required": ["type", "name", "width", "height", "fps"],
+    "additionalProperties": false,
+    "properties": {
+        "name":  { "type": "string", "minLength": 1,
+                   "description": "Node unique name. Required by NodeConfigBase::VerifyAndSet (not by this node's own VerifyStaticConfig) to initialise the logger on the first call." },
+        "type":  { "type": "string", "const": "OpticalFlow",
+                   "description": "Node type identifier. Always \"OpticalFlow\" for this node." },
+        "id":    { "type": "integer", "minimum": 0, "maximum": 255, "default": 255,
+                   "description": "Node unique ID. Optional; not enforced anywhere. Stored on nodeId.id but never otherwise read." },
+        "schemaVersion": { "$ref": "#/$defs/schemaVersion" },
+        "executeMode": { "type": "string", "default": "sync", "enum": ["sync"],
+                         "description": "Execution mode for ProcessFrameDescriptor. ParseStaticConfig hardcodes QC_EXECUTE_MODE_SYNC; there is no callback-driven async path at the static-config level." },
+        "format": { "type": "string", "enum": ["nv12","nv12_ubwc"], "default": "nv12",
+                    "description": "Input/output image format." },
+        "width":  { "type": "integer", "exclusiveMinimum": 0,
+                    "description": "Width in pixels of the I/O frame." },
+        "height": { "type": "integer", "exclusiveMinimum": 0,
+                    "description": "Height in pixels of the I/O frame." },
+        "fps":    { "type": "integer", "exclusiveMinimum": 0, "default": 30,
+                    "description": "Input frame rate, in frames per second." },
+        "motionMapFormat": { "type": "integer", "minimum": 0, "maximum": 0, "default": 0,
+                             "description": "Motion map output format. Only MOTION_FORMAT_12_LA (0) is currently defined." },
+        "motionMapFracEn": { "type": "boolean", "default": true,
+                             "description": "Enable fractional bits of motion vector values." },
+        "motionMapUpscale": { "type": "integer", "minimum": 0, "maximum": 2, "default": 0,
+                              "description": "Upscaling applied to the final motion vector output: 0=none, 1=2x, 2=4x." },
+        "motionDirection": { "type": "integer", "minimum": 0, "maximum": 2, "default": 0,
+                             "description": "Direction of local motion estimation: 0=forward, 1=backward, 2=bidirectional." },
+        "motionMapStepSize": { "type": "integer", "minimum": 0, "maximum": 2, "default": 0,
+                               "description": "Sampling step size for the motion map: 0=1, 1=2, 2=4." },
+        "confidenceOutputEn": { "type": "boolean", "default": false,
+                                "description": "Enable confidence map output." },
+        "refinementLevel": { "type": "integer", "minimum": 0, "maximum": 1, "default": 1,
+                             "description": "Refinement level for the output motion map: 0=none, 1=refined L1." },
+        "chromaProcEn": { "type": "boolean", "default": false,
+                          "description": "Enable chrominance processing." },
+        "maskLowTextureEn": { "type": "boolean", "default": false,
+                              "description": "Enable masking of low-texture regions." },
+        "computationAccuracy": { "type": "integer", "minimum": 0, "maximum": 2, "default": 1,
+                                 "description": "Underlying implementation accuracy: 0=low, 1=medium, 2=high." },
+        "noiseScaleSrc": { "type": "number", "minimum": -1.0, "maximum": 1.0, "default": 0.0,
+                           "description": "Source image noise scaling factor." },
+        "noiseScaleDst": { "type": "number", "minimum": -1.0, "maximum": 1.0, "default": 0.0,
+                           "description": "Destination image noise scaling factor." },
+        "noiseOffsetSrc": { "type": "number", "minimum": -1.0, "maximum": 1.0, "default": 0.0,
+                            "description": "Source image noise offset." },
+        "noiseOffsetDst": { "type": "number", "minimum": -1.0, "maximum": 1.0, "default": 0.0,
+                            "description": "Destination image noise offset." },
+        "motionVarianceTolerance": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.36,
+                                     "description": "Motion variance tolerance." },
+        "occlusionTolerance": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5,
+                                "description": "Occlusion tolerance." },
+        "initialPenalty": { "type": "number", "minimum": -1.0, "maximum": 1.0, "default": 0.19,
+                            "description": "Initial penalty for motion propagation." },
+        "edgePenalty": { "type": "number", "minimum": -1.0, "maximum": 1.0, "default": 0.08,
+                         "description": "Edge penalty for motion calculation." },
+        "smoothnessPenalty": { "type": "number", "minimum": -1.0, "maximum": 1.0, "default": 0.41,
+                               "description": "Smoothness constraint penalty." },
+        "neighborPenalty": { "type": "number", "minimum": -1.0, "maximum": 1.0, "default": 0.22,
+                             "description": "Neighbor penalty for motion calculation." },
+        "textureMetric": { "type": "integer", "minimum": 0, "maximum": 100, "default": 100,
+                           "description": "Texture quality importance metric." },
+        "edgeAlignMetric": { "type": "integer", "minimum": 0, "maximum": 100, "default": 100,
+                             "description": "Edge alignment importance metric." },
+        "motionVarianceMetric": { "type": "integer", "minimum": 0, "maximum": 100, "default": 100,
+                                  "description": "Motion variance importance metric." },
+        "occlusionMetric": { "type": "integer", "minimum": 0, "maximum": 100, "default": 100,
+                             "description": "Occlusion consistency importance metric." },
+        "segmentationThreshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5,
+                                   "description": "Segmentation bias threshold." },
+        "imageSharpnessThreshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.4,
+                                     "description": "Image sharpness threshold for edge detection." },
+        "mvEdgeThreshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.43,
+                             "description": "Motion vector edge selection threshold." },
+        "refinementThreshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.75,
+                                 "description": "Refinement threshold for motion vectors." },
+        "textureThreshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.167,
+                              "description": "Texture threshold for low-texture region detection." },
+        "lightingCondition": { "type": "integer", "minimum": 0, "maximum": 1, "default": 1,
+                               "description": "Lighting condition for automotive platform: 0=low, 1=high." },
+        "isFirstRequest": { "type": "boolean", "default": false,
+                            "description": "Indicates whether this is the first request." },
+        "requestId": { "type": "integer", "minimum": 0, "default": 0,
+                       "description": "Unique identifier for the request." }
+    },
+    "examples": [
+        {
+            "type":   "OpticalFlow",
+            "id":     0,
+            "name":   "optical_flow",
+            "format": "nv12",
+            "width":  1920,
+            "height": 1080,
+            "fps":    30
+        }
+    ]
+})json";
+
+static const std::string OPTICALFLOW_SCHEMA_VERSION = R"json({
+    "type": "string",
+    "const": "1.0.0",
+    "description": "Config schema version. Fixed at \"1.0.0\" for this node revision."
+})json";
+
 namespace QC
 {
 namespace Node
@@ -446,14 +589,223 @@ QCStatus_e OpticalFlowConfigIfs::VerifyAndSet( const std::string config, std::st
     return status;
 }
 
+QCStatus_e OpticalFlowConfigIfs::LoadJson( const std::string &json, DataTree &dt )
+{
+    std::string errors;
+    QCStatus_e status = dt.Load( json, errors );
+    if ( QC_STATUS_OK != status )
+    {
+        QC_LOG_ERROR( "OpticalFlowConfigIfs::LoadJson failed (status=%d): %s", status,
+                      errors.c_str() );
+        dt = DataTree();
+    }
+    return status;
+}
+
+// Serializes one QCBufferDescriptorInfo_t into the buffer-descriptor shape
+// used by buffers.inputs/outputs. OpticalFlow has both image inputs
+// (referenceImage/currentImage) and tensor outputs (forward/backward
+// motion and confidence), so both variants are handled here.
+static DataTree ConvertBufferDescriptorInfoToJson( const QCBufferDescriptorInfo_t &info )
+{
+    DataTree entry;
+
+    entry.Set<std::string>( "name", info.name );
+
+    const Memory::ImageProps_t *pImageProps = std::get_if<Memory::ImageProps_t>( &info.bufProps );
+    const Memory::TensorProps_t *pTensorProps =
+            std::get_if<Memory::TensorProps_t>( &info.bufProps );
+
+    if ( nullptr != pImageProps )
+    {
+        entry.Set<std::string>( "bufferType", "image" );
+        entry.SetImageFormat( "imageProps.format", pImageProps->format );
+        entry.Set<uint32_t>( "imageProps.width", pImageProps->width );
+        entry.Set<uint32_t>( "imageProps.height", pImageProps->height );
+
+        const uint32_t numPlanes = pImageProps->numPlanes;
+        std::vector<uint32_t> stride( pImageProps->stride, pImageProps->stride + numPlanes );
+        std::vector<uint32_t> actualHeight( pImageProps->actualHeight,
+                                            pImageProps->actualHeight + numPlanes );
+        std::vector<uint32_t> planeBufSize( pImageProps->planeBufSize,
+                                            pImageProps->planeBufSize + numPlanes );
+        entry.Set<uint32_t>( "imageProps.numPlanes", numPlanes );
+        entry.Set<uint32_t>( "imageProps.stride", stride );
+        entry.Set<uint32_t>( "imageProps.actualHeight", actualHeight );
+        entry.Set<uint32_t>( "imageProps.planeBufSize", planeBufSize );
+    }
+    else if ( nullptr != pTensorProps )
+    {
+        entry.Set<std::string>( "bufferType", "tensor" );
+        entry.SetTensorType( "tensorProps.tensorType", pTensorProps->tensorType );
+        std::vector<uint32_t> dims( pTensorProps->dims, pTensorProps->dims + pTensorProps->numDims );
+        entry.Set<uint32_t>( "tensorProps.dims", dims );
+        entry.Set<uint32_t>( "tensorProps.numDims", pTensorProps->numDims );
+    }
+
+    return entry;
+}
+
+// Build the node's {name, id} mapping from logical buffer name to
+// globalBufferId. There is no JSON key to override these IDs —
+// OpticalFlowBufferMapping_t's defaults (referenceImage=0, currentImage=1,
+// forwardMotion=2, backwardMotion=3, forwardConfidence=4,
+// backwardConfidence=5) are the only IDs ProcessFrameDescriptor ever looks
+// up against. Looked up by name rather than hardcoded per-direction
+// blocks, so this naturally matches whichever inputs/outputs
+// ParseStaticConfig actually populated for the current motionDirection/
+// confidenceOutputEn combination.
+static std::vector<DataTree> BuildBufferIdMap( const OpticalFlow_Config_t &config )
+{
+    std::vector<DataTree> result;
+    const OpticalFlowBufferMapping_t &bufferMap = config.bufferMap;
+
+    auto lookupId = [&bufferMap]( const std::string &name ) -> uint32_t {
+        uint32_t id = UINT32_MAX;
+        if ( "referenceImage" == name )
+        {
+            id = bufferMap.referenceImageBufferId;
+        }
+        else if ( "currentImage" == name )
+        {
+            id = bufferMap.currentImageBufferId;
+        }
+        else if ( "forwardMotion" == name )
+        {
+            id = bufferMap.fwdMotionBufferId;
+        }
+        else if ( "backwardMotion" == name )
+        {
+            id = bufferMap.bwdMotionBufferId;
+        }
+        else if ( "forwardConfidence" == name )
+        {
+            id = bufferMap.fwdConfBufferId;
+        }
+        else if ( "backwardConfidence" == name )
+        {
+            id = bufferMap.bwdConfBufferId;
+        }
+        else
+        {
+            /* unknown name; leave id as UINT32_MAX */
+        }
+        return id;
+    };
+
+    for ( auto &info : config.inputs )
+    {
+        DataTree entry;
+        entry.Set<std::string>( "name", info.name );
+        entry.Set<uint32_t>( "id", lookupId( info.name ) );
+        result.push_back( entry );
+    }
+    for ( auto &info : config.outputs )
+    {
+        DataTree entry;
+        entry.Set<std::string>( "name", info.name );
+        entry.Set<uint32_t>( "id", lookupId( info.name ) );
+        result.push_back( entry );
+    }
+
+    return result;
+}
+
 QCStatus_e OpticalFlowConfigIfs::GetOptions( std::string &options )
 {
-    DataTree dt;
-    dt.Set<uint32_t>( "version", QCNODE_OFL_VERSION );
-    m_options = dt.Dump();
+    QCStatus_e status = QC_STATUS_OK;
+
+    if ( false == m_bSchemaLoaded )
+    {
+        DataTree staticSchema;
+        DataTree schemaVersion;
+        QCStatus_e loadStatus = QC_STATUS_OK;
+
+        loadStatus = LoadJson( OPTICALFLOW_STATIC_CONFIG_SCHEMA, staticSchema );
+        if ( QC_STATUS_OK == loadStatus )
+        {
+            loadStatus = LoadJson( OPTICALFLOW_SCHEMA_VERSION, schemaVersion );
+        }
+
+        if ( QC_STATUS_OK != loadStatus )
+        {
+            QC_ERROR( "OpticalFlowConfigIfs: failed to parse one of the file-scope schema "
+                      "literals; m_options remains empty." );
+            status = loadStatus;
+        }
+        else
+        {
+            m_optionsTree.Set<uint32_t>( "version", QCNODE_OFL_VERSION );
+
+            m_optionsTree.Set<std::string>( "config.$schema",
+                                            "https://json-schema.org/draft/2020-12/schema" );
+            m_optionsTree.Set<std::string>( "config.type", "object" );
+            std::vector<std::string> configRequired = { "static" };
+            m_optionsTree.Set( "config.required", configRequired );
+            m_optionsTree.Set<std::string>( "config.properties.static.$ref",
+                                            "#/$defs/staticConfig" );
+            m_optionsTree.Set<bool>( "config.additionalProperties", false );
+
+            m_optionsTree.Set( "config.$defs.staticConfig", staticSchema );
+            m_optionsTree.Set( "config.$defs.schemaVersion", schemaVersion );
+
+            // buffers / bufferIdMap — empty placeholders until the block
+            // below (populated unconditionally since Optical Flow has no
+            // externally-loaded model; buffer info is cheap to derive from
+            // the already-parsed static config).
+            std::vector<DataTree> emptyArr;
+            m_optionsTree.Set( "buffers.inputs", emptyArr );
+            m_optionsTree.Set( "buffers.outputs", emptyArr );
+            m_optionsTree.Set( "bufferIdMap", emptyArr );
+
+            m_options = m_optionsTree.Dump();
+            m_bSchemaLoaded = true;
+        }
+    }
+
+    // m_config is a plain member (not behind a pointer that could be
+    // null), so buffers/bufferIdMap are simply recomputed fresh from
+    // m_config.inputs/outputs on every call rather than cached. Before a
+    // successful VerifyAndSet(), m_config.inputs/outputs are empty (their
+    // default QCNodeConfigBase_t state), so this naturally yields empty
+    // buffers/bufferIdMap without needing a null-pointer guard.
+    if ( true == m_bSchemaLoaded )
+    {
+        std::vector<DataTree> inputBufs;
+        std::vector<DataTree> outputBufs;
+        for ( auto &info : m_config.inputs )
+        {
+            inputBufs.push_back( ConvertBufferDescriptorInfoToJson( info ) );
+        }
+        for ( auto &info : m_config.outputs )
+        {
+            outputBufs.push_back( ConvertBufferDescriptorInfoToJson( info ) );
+        }
+        m_optionsTree.Set( "buffers.inputs", inputBufs );
+        m_optionsTree.Set( "buffers.outputs", outputBufs );
+
+        // Always rebuilt (not gated on inputs being non-empty): BuildBufferIdMap
+        // naturally returns an empty vector when inputs/outputs are both empty,
+        // which is exactly what's needed after Reset() clears m_config -- a
+        // guard here would leave bufferIdMap stuck at its last non-empty value.
+        std::vector<DataTree> globalMap = BuildBufferIdMap( m_config );
+        m_optionsTree.Set( "bufferIdMap", globalMap );
+
+        m_options = m_optionsTree.Dump();
+    }
 
     options = m_options;
-    return QC_STATUS_OK;
+    return status;
+}
+
+void OpticalFlowConfigIfs::Reset()
+{
+    // Not m_config = OpticalFlow_Config_t(): operator= does a raw memcpy
+    // (see above), which would skip m_config's existing inputs/outputs
+    // vector destructors and leak their buffers. Clearing only the two
+    // fields GetOptions() actually reads is both sufficient and safe.
+    m_config.inputs.clear();
+    m_config.outputs.clear();
 }
 
 
@@ -1414,6 +1766,8 @@ QCStatus_e OpticalFlow::DeInitialize()
             QC_ERROR( "OpticalFlow: Session destroy failed %d", ret );
         }
         m_session = nullptr;
+
+        m_configIfs.Reset();
     }
 
     return ret;

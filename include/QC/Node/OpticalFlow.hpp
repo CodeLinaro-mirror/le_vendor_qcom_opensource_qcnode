@@ -249,9 +249,10 @@ public:
 
     /**
      * @brief Get Configuration Options
-     * @return A reference string to the JSON configuration options.
-     * @note
-     * TODO: Provide a more detailed introduction about the JSON configuration options.
+     * @return A self-describing JSON Schema (Draft 2020-12) describing the full
+     *         configurable surface of the Optical Flow node, plus runtime observations
+     *         (version). The output is loadable standalone in JSON-Schema tools
+     *         (e.g. JEdison) without any out-of-band documentation.
      */
     virtual QCStatus_e GetOptions( std::string &options );
 
@@ -261,13 +262,27 @@ public:
      */
     virtual const QCNodeConfigBase_t &Get() { return m_config; };
 
+    /** @brief Clear m_config on DeInitialize() so GetOptions() stops reporting stale buffers. */
+    void Reset();
+
 private:
     QCStatus_e VerifyStaticConfig( DataTree &dt, std::string &errors );
     QCStatus_e ParseStaticConfig( DataTree &dt, std::string &errors );
     QCStatus_e ApplyDynamicConfig( DataTree &dt, std::string &errors );
 
+    /**
+     * @brief Parse a JSON literal (used for the schema raw strings) into a DataTree.
+     * @param[in]  json  The raw JSON string.
+     * @param[out] dt    On success, the parsed DataTree.
+     * @return QC_STATUS_OK on success; the underlying DataTree::Load status on failure.
+     * @note On failure, dt is left in its default-constructed (empty) state.
+     */
+    static QCStatus_e LoadJson( const std::string &json, DataTree &dt );
+
     OpticalFlow_Config_t m_config;
     std::string m_options;
+    DataTree m_optionsTree;
+    bool m_bSchemaLoaded = false;
 };
 
 // TODO: how to handle OpticalFlowMonitorConfig
