@@ -10,7 +10,7 @@ namespace QC
 namespace Node
 {
 
-REGISTER_NODE( QC_NODE_TYPE_QCX, Camera )
+const NodeRegistrar<Camera> g_registerCamera{ QC_NODE_TYPE_QCX };
 
 using namespace QC::Memory;
 
@@ -94,6 +94,8 @@ QCStatus_e Camera::DeInitialize()
             status = status2;
             QC_ERROR( "Failed to deinitialize camera" );
         }
+
+        m_configIfs.Reset();
 
         status2 = NodeBase::DeInitialize();
         if ( QC_STATUS_OK != status2 )
