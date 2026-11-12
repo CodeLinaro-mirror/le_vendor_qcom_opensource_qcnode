@@ -6,6 +6,181 @@
 #include "svBuffer.h"
 #include <unistd.h>
 
+// JSON Schema (Draft 2020-12) bodies, embedded as raw strings.
+// The full GetOptions() output structure:
+//   version      — QCNODE_DFS_VERSION packed integer (compile-time)
+//   config       — self-contained Draft 2020-12 schema with $defs so the user
+//                  can paste `config` into JEdison standalone.
+//   buffers      — inputs/outputs descriptors, derived from the already-
+//                  parsed static config (DepthFromStereo_Config_t).
+//   bufferIdMap  — logical buffer name -> globalBufferId mapping, taken
+//                  from DepthFromStereo_Config_t::bufferMap (fixed IDs;
+//                  there is no JSON key to override them today).
+//
+// Design notes:
+//   - config.$defs carries staticConfig, schemaVersion.
+//   - config.properties.static.$ref -> "#/$defs/staticConfig"
+//   - DepthFromStereo has no processorType/coreId/socId concept at all:
+//     ParseStaticConfig hardcodes processor = QC_PROCESSOR_MAX and
+//     coreIds = {} unconditionally, so the schema has no socId
+//     discriminator and no allOf branches.
+//   - noiseOffsetPrimary/noiseOffsetAux/noiseScalePrimary/noiseScaleAux:
+//     VerifyStaticConfig range-checks the DIFFERENTLY-NAMED keys
+//     offsetPrimary/offsetAux/scalePrimary/scaleAux (which
+//     ParseStaticConfig never reads), while the keys ParseStaticConfig
+//     actually stores into m_config are read with no range check at all.
+//     This is a pre-existing key-name mismatch in VerifyStaticConfig/
+//     ParseStaticConfig, not introduced here; the schema below documents
+//     the actual (unvalidated) runtime behavior of the keys that take
+//     effect rather than the dead keys VerifyStaticConfig checks.
+//   - imageSharpnessThreshold: VerifyStaticConfig's local default (0.0f)
+//     differs from ParseStaticConfig's stored default (0.29f); the schema
+//     documents the latter since that's the value actually used.
+//   - "schemaVersion" and "type" are intentionally left out of "required":
+//     VerifyStaticConfig never checks either one, so a config missing them
+//     is accepted by VerifyAndSet today. Declaring them required would
+//     make the schema reject configs the node actually accepts — "type"
+//     keeps its "const" so a value, if present, must still be
+//     "DepthFromStereo".
+
+static const std::string DFS_STATIC_CONFIG_SCHEMA = R"json({
+    "type": "object",
+    "title": "DepthFromStereo Static Config",
+    "required": ["name", "width", "height", "fps"],
+    "additionalProperties": false,
+    "properties": {
+        "name":          { "type": "string", "minLength": 1,
+                           "description": "Node unique name. Required by NodeConfigBase::VerifyAndSet (not by this node's own VerifyStaticConfig) to initialise the logger on the first call." },
+        "type":          { "type": "string", "const": "DepthFromStereo",
+                           "description": "Node type identifier. Always \"DepthFromStereo\" for this node." },
+        "id":            { "type": "integer", "minimum": 0, "maximum": 255,
+                           "description": "Node unique ID." },
+        "schemaVersion": { "$ref": "#/$defs/schemaVersion" },
+        "executeMode":   { "type": "string", "default": "sync", "enum": ["sync"],
+                           "description": "Execution mode for ProcessFrameDescriptor. ParseStaticConfig hardcodes QC_EXECUTE_MODE_SYNC; there is no callback-driven async path at the static-config level." },
+        "width":         { "type": "integer", "minimum": 1,
+                           "description": "Frame width in pixels, shared by both primaryImage and auxiliaryImage inputs." },
+        "height":        { "type": "integer", "minimum": 1,
+                           "description": "Frame height in pixels, shared by both inputs." },
+        "fps":           { "type": "integer", "minimum": 1,
+                           "description": "Input frame rate. VerifyStaticConfig rejects an omitted/zero value, so this is effectively required despite ParseStaticConfig's unreachable 30 fallback." },
+        "format":        { "type": "string", "default": "nv12", "enum": ["nv12","nv12_ubwc"],
+                           "description": "Input image format for both primaryImage and auxiliaryImage." },
+        "disparityFormat": { "type": "integer", "enum": [0], "default": 0,
+                           "description": "Disparity map output format. Only DISP_FORMAT_P012_LA_Y_ONLY (0) exists today (DISP_FORMAT_MAX = 1)." },
+        "confidenceOutputEn": { "type": "boolean", "default": true,
+                           "description": "Enable the disparityConfidence output buffer. When false, only disparityMap is emitted." },
+        "processingMode": { "type": "integer", "enum": [0,1,2], "default": 0,
+                           "description": "0 = AUTO, 1 = DL, 2 = SGM (ProcessingMode_e)." },
+        "noiseOffsetPrimary": { "type": "number", "default": 0.0,
+                           "description": "Primary-image noise offset. Not range-checked by VerifyStaticConfig today (see file-level note above)." },
+        "noiseOffsetAux": { "type": "number", "default": 0.0,
+                           "description": "Auxiliary-image noise offset. Not range-checked by VerifyStaticConfig today (see file-level note above)." },
+        "modelType":     { "type": "integer", "minimum": 0, "maximum": 4, "default": 1,
+                           "description": "Model type used for disparity computation." },
+        "modelSwitchFrameCount": { "type": "integer", "minimum": 0, "maximum": 255, "default": 10,
+                           "description": "Minimum frames before a model switch. Not range-checked by VerifyStaticConfig." },
+        "prevDisparityFactor": { "type": "number", "minimum": 0.5, "maximum": 2, "default": 1.0,
+                           "description": "Previous-disparity smoothing factor." },
+        "disparityMapPrecision": { "type": "integer", "enum": [0,1,2], "default": 0,
+                           "description": "0 = FRAC_6BIT, 1 = FRAC_4BIT, 2 = INT (DispMapPrecision_e)." },
+        "refinementLevel": { "type": "integer", "enum": [0,1,2], "default": 1,
+                           "description": "0 = NONE, 1 = REFINED_L1, 2 = REFINED_L2 (RefinementLevel_e)." },
+        "occlusionOutputEn": { "type": "boolean", "default": false,
+                           "description": "Enable occlusion statistics in the underlying StereoDisparity config. Does not add a node-level output buffer." },
+        "disparityStatsEn": { "type": "boolean", "default": false,
+                           "description": "Enable disparity statistics tracking." },
+        "rectificationErrorStatsEn": { "type": "boolean", "default": false,
+                           "description": "Enable rectification error statistics." },
+        "chromaProcEN":  { "type": "boolean", "default": false,
+                           "description": "Enable chrominance processing." },
+        "maskLowTextureEn": { "type": "boolean", "default": false,
+                           "description": "Enable masking of low-texture regions." },
+        "confidenceThreshold": { "type": "integer", "minimum": 0, "maximum": 255, "default": 210,
+                           "description": "Minimum confidence threshold." },
+        "disparityThreshold": { "type": "integer", "minimum": 0, "maximum": 255, "default": 64,
+                           "description": "Maximum disparity threshold." },
+        "noiseScalePrimary": { "type": "number", "default": 0.0,
+                           "description": "Primary-image noise scaling factor. Not range-checked by VerifyStaticConfig today (see file-level note above)." },
+        "noiseScaleAux": { "type": "number", "default": 0.0,
+                           "description": "Auxiliary-image noise scaling factor. Not range-checked by VerifyStaticConfig today (see file-level note above)." },
+        "rectificationErrTolerance": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.29,
+                           "description": "Rectification error tolerance." },
+        "segmentationThreshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5,
+                           "description": "Segmentation threshold for region detection." },
+        "textureThreshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.167,
+                           "description": "Texture threshold for feature detection." },
+        "searchDirection": { "type": "integer", "enum": [0,1], "default": 0,
+                           "description": "0 = L2R, 1 = R2L (SearchDirection_e)." },
+        "initialPenalty": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.19,
+                           "description": "Initial penalty for disparity propagation." },
+        "edgePenalty":   { "type": "number", "minimum": 0, "maximum": 1, "default": 0.08,
+                           "description": "Penalty applied to edges during matching." },
+        "smoothnessPenalty": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.41,
+                           "description": "Smoothness constraint penalty." },
+        "neighbourPenalty": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.22,
+                           "description": "Penalty based on neighbouring disparities." },
+        "imageSharpnessThreshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.29,
+                           "description": "Threshold for image sharpness checks." },
+        "farAwayDisparityLimit": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.0,
+                           "description": "Maximum disparity allowed for distant objects." },
+        "disparityEdgeThreshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.43,
+                           "description": "Threshold for disparity edge detection." },
+        "matchingCostMetric": { "type": "integer", "minimum": 0, "maximum": 100, "default": 100,
+                           "description": "Cost metric used in the matching algorithm." },
+        "textureMetric": { "type": "integer", "minimum": 0, "maximum": 100, "default": 100,
+                           "description": "Texture-based cost metric." },
+        "edgeAlignMetric": { "type": "integer", "minimum": 0, "maximum": 100, "default": 100,
+                           "description": "Edge alignment metric used in SGM." },
+        "disparityVarianceMetric": { "type": "integer", "minimum": 0, "maximum": 100, "default": 100,
+                           "description": "Variance metric used for disparity consistency." },
+        "occlusionMetric": { "type": "integer", "minimum": 0, "maximum": 100, "default": 100,
+                           "description": "Occlusion detection metric." },
+        "disparityVarianceTolerance": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.36,
+                           "description": "Tolerance for disparity variance checks." },
+        "occlusionTolerance": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5,
+                           "description": "Tolerance for occlusion detection." },
+        "refinementThreshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.75,
+                           "description": "Threshold for refinement steps." },
+        "maxDisparityRange": { "type": "integer", "minimum": 16, "maximum": 92, "default": 64,
+                           "description": "Maximum disparity range supported." }
+    },
+    "examples": [
+        {
+            "schemaVersion": "1.0.0",
+            "type":          "DepthFromStereo",
+            "id":            0,
+            "name":          "dfs_front",
+            "width":         1920,
+            "height":        1024,
+            "fps":           30,
+            "format":        "nv12",
+            "confidenceOutputEn": true
+        }
+    ]
+})json";
+
+// Shared $defs entry — referenced by staticConfig.schemaVersion via
+// $ref: "#/$defs/schemaVersion".
+static const std::string DFS_SCHEMA_VERSION = R"json({
+    "type": "string",
+    "const": "1.0.0",
+    "description": "Config schema version. Fixed at \"1.0.0\" for this node revision."
+})json";
+
+// "config" wrapper — flat sub-tree composition: built from a single Load()
+// of one literal (checked status), rather than many individual dotted-path
+// Set() calls which give no error signal on failure.
+static const std::string DFS_CONFIG_WRAPPER = R"json({
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": ["static"],
+    "additionalProperties": false,
+    "properties": {
+        "static": { "$ref": "#/$defs/staticConfig" }
+    }
+})json";
+
 namespace QC
 {
 namespace Node
@@ -405,16 +580,16 @@ QCStatus_e DepthFromStereoConfigIfs::ParseStaticConfig( DataTree &dt, std::strin
             return status;
         }
         m_config.inputs = {
-            { "primaryImage", QC_BUFFER_TYPE_IMAGE, inputProps },
-            { "auxiliaryImage", QC_BUFFER_TYPE_IMAGE, inputProps },
+                { "primaryImage", QC_BUFFER_TYPE_IMAGE, inputProps },
+                { "auxiliaryImage", QC_BUFFER_TYPE_IMAGE, inputProps },
         };
         const uint32_t disparityHeight = ( ( m_config.height + 1U ) / 2U ) * 2U;
         const uint32_t disparityWidth = ( ( m_config.width + 127U ) / 128U ) * 128U;
         m_config.outputs = {
-            { "disparityMap", QC_BUFFER_TYPE_TENSOR,
-              Memory::TensorProps_t( QC_TENSOR_TYPE_UINT_16,
-                                     { 1U, disparityHeight, disparityWidth, 1U },
-                                     QC_MEMORY_ALLOCATOR_DMA_EVA ) },
+                { "disparityMap", QC_BUFFER_TYPE_TENSOR,
+                  Memory::TensorProps_t( QC_TENSOR_TYPE_UINT_16,
+                                         { 1U, disparityHeight, disparityWidth, 1U },
+                                         QC_MEMORY_ALLOCATOR_DMA_EVA ) },
         };
         if ( m_config.confidenceOutputEn )
         {
@@ -461,14 +636,216 @@ QCStatus_e DepthFromStereoConfigIfs::VerifyAndSet( const std::string config, std
     return status;
 }
 
+// Parses a schema literal into a DataTree, logging and resetting to empty
+// on failure so callers never see partial data. File-local (not a
+// DepthFromStereoConfigIfs member) since it is only ever used by
+// GetOptions() below to parse the file-scope schema literals.
+static QCStatus_e LoadJson( const std::string &json, DataTree &dt )
+{
+    std::string errors;
+    QCStatus_e status = dt.Load( json, errors );
+    if ( QC_STATUS_OK != status )
+    {
+        QC_LOG_ERROR( "DepthFromStereoConfigIfs::LoadJson failed (status=%d): %s", status,
+                      errors.c_str() );
+        dt = DataTree();
+    }
+    return status;
+}
+
+// Serializes one QCBufferDescriptorInfo_t into the buffer-descriptor shape
+// used by buffers.inputs/outputs. DepthFromStereo has both image inputs
+// (primaryImage/auxiliaryImage) and tensor outputs (disparityMap/
+// disparityConfidence), so both variants are handled here.
+static DataTree ConvertBufferDescriptorInfoToJson( const QCBufferDescriptorInfo_t &info )
+{
+    DataTree entry;
+
+    entry.Set<std::string>( "name", info.name );
+
+    const Memory::ImageProps_t *pImageProps = std::get_if<Memory::ImageProps_t>( &info.bufProps );
+    const Memory::TensorProps_t *pTensorProps =
+            std::get_if<Memory::TensorProps_t>( &info.bufProps );
+
+    if ( nullptr != pImageProps )
+    {
+        entry.Set<std::string>( "bufferType", "image" );
+        entry.SetImageFormat( "imageProps.format", pImageProps->format );
+        entry.Set<uint32_t>( "imageProps.width", pImageProps->width );
+        entry.Set<uint32_t>( "imageProps.height", pImageProps->height );
+
+        const uint32_t numPlanes = pImageProps->numPlanes;
+        std::vector<uint32_t> stride( pImageProps->stride, pImageProps->stride + numPlanes );
+        std::vector<uint32_t> actualHeight( pImageProps->actualHeight,
+                                            pImageProps->actualHeight + numPlanes );
+        std::vector<uint32_t> planeBufSize( pImageProps->planeBufSize,
+                                            pImageProps->planeBufSize + numPlanes );
+        entry.Set<uint32_t>( "imageProps.numPlanes", numPlanes );
+        entry.Set<uint32_t>( "imageProps.stride", stride );
+        entry.Set<uint32_t>( "imageProps.actualHeight", actualHeight );
+        entry.Set<uint32_t>( "imageProps.planeBufSize", planeBufSize );
+    }
+    else if ( nullptr != pTensorProps )
+    {
+        entry.Set<std::string>( "bufferType", "tensor" );
+        entry.SetTensorType( "tensorProps.tensorType", pTensorProps->tensorType );
+        std::vector<uint32_t> dims( pTensorProps->dims,
+                                    pTensorProps->dims + pTensorProps->numDims );
+        entry.Set<uint32_t>( "tensorProps.dims", dims );
+        entry.Set<uint32_t>( "tensorProps.numDims", pTensorProps->numDims );
+    }
+
+    return entry;
+}
+
+// Build the node's {name, id} mapping from logical buffer name to
+// globalBufferId. There is no JSON key to override these IDs —
+// DepthFromStereoBufferMapping_t's
+// defaults (primaryImage=0, auxiliaryImage=1, disparityMap=2,
+// disparityConfidence=3) are the only IDs ProcessFrameDescriptor ever
+// looks up against, so they are read directly from bufferMap rather than
+// reinvented as a sequential counter here. disparityConfidence is only
+// included when confidenceOutputEn actually added that output buffer.
+static std::vector<DataTree> BuildBufferIdMap( const DepthFromStereo_Config_t &config )
+{
+    std::vector<DataTree> result;
+    const DepthFromStereoBufferMapping_t &bufferMap = config.bufferMap;
+
+    DataTree primary;
+    primary.Set<std::string>( "name", "primaryImage" );
+    primary.Set<uint32_t>( "id", bufferMap.primaryImageBufferId );
+    result.push_back( primary );
+
+    DataTree aux;
+    aux.Set<std::string>( "name", "auxiliaryImage" );
+    aux.Set<uint32_t>( "id", bufferMap.auxilaryImageBufferId );
+    result.push_back( aux );
+
+    DataTree disparityMap;
+    disparityMap.Set<std::string>( "name", "disparityMap" );
+    disparityMap.Set<uint32_t>( "id", bufferMap.disparityMapBufferId );
+    result.push_back( disparityMap );
+
+    if ( config.confidenceOutputEn )
+    {
+        DataTree disparityConfidence;
+        disparityConfidence.Set<std::string>( "name", "disparityConfidence" );
+        disparityConfidence.Set<uint32_t>( "id", bufferMap.disparityConfidenceMapBufferId );
+        result.push_back( disparityConfidence );
+    }
+
+    return result;
+}
+
 QCStatus_e DepthFromStereoConfigIfs::GetOptions( std::string &options )
 {
-    DataTree dt;
-    dt.Set<uint32_t>( "version", QCNODE_DFS_VERSION );
-    m_options = dt.Dump();
+    QCStatus_e status = QC_STATUS_OK;
+
+    // First call: parse the file-scope schema literals into m_optionsTree
+    // and serialise. Gated by m_bSchemaLoaded so subsequent calls skip the
+    // (relatively expensive) JSON parsing. If any LoadJson fails — which
+    // would indicate a malformed schema literal — log and return the
+    // (empty) m_options; the flag stays false so a future call can retry.
+    if ( false == m_bSchemaLoaded )
+    {
+        DataTree staticSchema;
+        DataTree schemaVersion;
+        DataTree configWrapper;
+        QCStatus_e loadStatus = QC_STATUS_OK;
+
+        loadStatus = LoadJson( DFS_STATIC_CONFIG_SCHEMA, staticSchema );
+        if ( QC_STATUS_OK == loadStatus )
+        {
+            loadStatus = LoadJson( DFS_SCHEMA_VERSION, schemaVersion );
+        }
+        if ( QC_STATUS_OK == loadStatus )
+        {
+            loadStatus = LoadJson( DFS_CONFIG_WRAPPER, configWrapper );
+        }
+
+        if ( QC_STATUS_OK != loadStatus )
+        {
+            QC_ERROR( "DepthFromStereoConfigIfs: failed to parse one of the file-scope schema "
+                      "literals; m_options remains empty." );
+            status = loadStatus;
+        }
+        else
+        {
+            // configWrapper is self-contained: carries its own $defs so the
+            // user can copy `config` and paste into JEdison standalone.
+            // Composed as one flat subtree (checked via LoadJson's status
+            // above) rather than many individual dotted-path Set() calls.
+            configWrapper.Set( "$defs.staticConfig", staticSchema );
+            configWrapper.Set( "$defs.schemaVersion", schemaVersion );
+
+            m_optionsTree.Set<uint32_t>( "version", QCNODE_DFS_VERSION );
+            m_optionsTree.Set( "config", configWrapper );
+
+            // buffers / bufferIdMap — empty placeholders until the block
+            // below (populated unconditionally since DepthFromStereo has
+            // no externally-loaded model; buffer info is cheap to derive
+            // from the already-parsed static config).
+            std::vector<DataTree> emptyArr;
+            m_optionsTree.Set( "buffers.inputs", emptyArr );
+            m_optionsTree.Set( "buffers.outputs", emptyArr );
+            m_optionsTree.Set( "bufferIdMap", emptyArr );
+
+            m_options = m_optionsTree.Dump();
+            m_bSchemaLoaded = true;
+        }
+    }
+
+    // DepthFromStereo has no externally-loaded model, and m_config is a
+    // plain member (not behind a pointer that could be null), so buffers/
+    // bufferIdMap are simply recomputed fresh from m_config.inputs/outputs
+    // on every call rather than cached. Before a
+    // successful VerifyAndSet(), m_config.inputs/outputs are empty (their
+    // default QCNodeConfigBase_t state), so this naturally yields empty
+    // buffers/bufferIdMap without needing a null-pointer guard.
+    if ( true == m_bSchemaLoaded )
+    {
+        std::vector<DataTree> inputBufs;
+        std::vector<DataTree> outputBufs;
+        for ( auto &info : m_config.inputs )
+        {
+            inputBufs.push_back( ConvertBufferDescriptorInfoToJson( info ) );
+        }
+        for ( auto &info : m_config.outputs )
+        {
+            outputBufs.push_back( ConvertBufferDescriptorInfoToJson( info ) );
+        }
+        m_optionsTree.Set( "buffers.inputs", inputBufs );
+        m_optionsTree.Set( "buffers.outputs", outputBufs );
+
+        if ( false == m_config.outputs.empty() )
+        {
+            std::vector<DataTree> globalMap = BuildBufferIdMap( m_config );
+            m_optionsTree.Set( "bufferIdMap", globalMap );
+        }
+        else
+        {
+            // Explicitly clear rather than leave untouched: BuildBufferIdMap()
+            // derives its entries from m_config.bufferMap/confidenceOutputEn,
+            // not from m_config.outputs, so it would happily return a non-empty
+            // map even when outputs is empty (pre-VerifyAndSet(), or after
+            // Reset() clears outputs post-DeInitialize()) — without this branch
+            // m_optionsTree's bufferIdMap would keep whatever it was set to on
+            // the last call that did have outputs, i.e. go stale.
+            std::vector<DataTree> emptyMap;
+            m_optionsTree.Set( "bufferIdMap", emptyMap );
+        }
+
+        m_options = m_optionsTree.Dump();
+    }
 
     options = m_options;
-    return QC_STATUS_OK;
+    return status;
+}
+
+void DepthFromStereoConfigIfs::Reset()
+{
+    m_config.inputs.clear();
+    m_config.outputs.clear();
 }
 
 
@@ -1389,6 +1766,8 @@ QCStatus_e DepthFromStereo::DeInitialize()
             QC_ERROR( "DepthFromStereo: Session destroy failed %d", ret );
         }
         m_session = nullptr;
+
+        m_configIfs.Reset();
     }
 
     return ret;

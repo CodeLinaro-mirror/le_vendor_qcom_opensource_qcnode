@@ -21,7 +21,7 @@ using namespace SV;
 
 /** @brief The QCNode Depth from Stereo Version */
 #define QCNODE_DFS_VERSION_MAJOR 2U
-#define QCNODE_DFS_VERSION_MINOR 2U
+#define QCNODE_DFS_VERSION_MINOR 3U
 #define QCNODE_DFS_VERSION_PATCH 0U
 
 #define QCNODE_DFS_VERSION                                                                         \
@@ -48,7 +48,7 @@ typedef struct DepthFromStereoBufferMapping
         : primaryImageBufferId( QC_NODE_DFS_PRIMARY_IMAGE_BUFF_ID ),
           auxilaryImageBufferId( QC_NODE_DFS_AUXILARY_IMAGE_BUFF_ID ),
           disparityMapBufferId( QC_NODE_DFS_DISPARITY_MAP_BUFF_ID ),
-          disparityConfidenceMapBufferId( QC_NODE_DFS_DISPARITY_CONFIDANCE_MAP_BUFF_ID ) {};
+          disparityConfidenceMapBufferId( QC_NODE_DFS_DISPARITY_CONFIDANCE_MAP_BUFF_ID ){};
 
     uint32_t primaryImageBufferId;
     uint32_t auxilaryImageBufferId;
@@ -185,9 +185,9 @@ public:
      *        "id": "The Node unique ID, type: uint32_t, default: 0",
      *        "width": "The width in pixels of the I/O frame, type: uint32_t, default: 0",
      *        "height": "The height in pixels of the I/O frame, type: uint32_t, default: 0",
-     *        "frameRate": "Input frames per second, type: uint32_t, default: 30",
-     *        "format": "Input image format (e.g., NV12, NV12_UBWC, P010), type: uint32_t,
-     * default:nv12", "confidenceOutputEn": "Enable confidence output, type: bool, default: false",
+     *        "fps": "Input frames per second, type: uint32_t, default: 30",
+     *        "format": "Input image format (NV12 or NV12_UBWC only), type: uint32_t,
+     * default:nv12", "confidenceOutputEn": "Enable confidence output, type: bool, default: true",
      *        "processingMode": "Processing mode selector, type: ProcessingMode_e, default:
      * PROCESSING_MODE_AUTO", "noiseOffsetPrimary": "Primary noise offset, type: float32_t, default:
      * 0.0f", "noiseOffsetAux": "Auxiliary noise offset, type: float32_t, default: 0.0f",
@@ -197,26 +197,26 @@ public:
      * float32_t, default: 1.0f", "disparityMapPrecision": "Precision level for disparity map, type:
      * DispMapPrecision_e, default: DISP_MAP_PRECISION_FRAC_6BIT", "refinementLevel": "Refinement
      * level applied during disparity estimation, type: RefinementLevel_e, default:
-     * REFINEMENT_LEVEL_REFINED_L2", "occlusionOutputEn": "Enable occlusion output, type: bool,
+     * REFINEMENT_LEVEL_REFINED_L1", "occlusionOutputEn": "Enable occlusion output, type: bool,
      * default: false", "disparityStatsEn": "Enable disparity statistics tracking, type: bool,
      * default: false", "rectificationErrorStatsEn": "Enable rectification error statistics, type:
      * bool, default: false", "chromaProcEN": "Enable chrominance processing, type: bool, default:
      * false", "maskLowTextureEn": "Enable masking of low-texture regions, type: bool, default:
      * false", "confidenceThreshold": "Minimum confidence threshold, type: uint32_t, default: 210",
      *        "disparityThreshold": "Maximum disparity threshold, type: uint32_t, default: 64",
-     *        "noiseScalePri": "Primary noise scaling factor, type: float32_t, default: 1.0f",
-     *        "noiseScaleAux": "Auxiliary noise scaling factor, type: float32_t, default: 1.0f",
+     *        "noiseScalePrimary": "Primary noise scaling factor, type: float32_t, default: 0.0f",
+     *        "noiseScaleAux": "Auxiliary noise scaling factor, type: float32_t, default: 0.0f",
      *        "rectificationErrTolerance": "Rectification error tolerance, type: float32_t, default:
      * 0.29", "segmentationThreshold": "Segmentation threshold for region detection, type:
      * float32_t, default: 0.5f", "textureThreshold": "Texture threshold for feature detection,
      * type: float32_t, default: 0.167f", "searchDirection": "Search direction for stereo matching
      * (0=L2R, 1=R2L), type: SearchDirection_e, default: SEARCH_DIRECTION_L2R", "edgePenalty":
-     * "Penalty applied to edges during matching, type: float32_t, default: 0.0f", "initialPenalty":
-     * "Initial penalty for disparity propagation, type: float32_t, default: 0.0f",
-     *        "neighborPenalty": "Penalty based on neighboring disparities, type: float32_t,
-     * default: 0.0f", "smoothnessPenalty": "Smoothness constraint penalty, type: float32_t,
-     * default: 0.0f", "imageSharpnessThreshold": "Threshold for image sharpness checks, type:
-     * float32_t, default: 0.4f", "farAwayDisparityLimit": "Maximum disparity allowed for distant
+     * "Penalty applied to edges during matching, type: float32_t, default: 0.08f",
+     * "initialPenalty": "Initial penalty for disparity propagation, type: float32_t, default:
+     * 0.19f", "neighbourPenalty": "Penalty based on neighbouring disparities, type: float32_t,
+     * default: 0.22f", "smoothnessPenalty": "Smoothness constraint penalty, type: float32_t,
+     * default: 0.41f", "imageSharpnessThreshold": "Threshold for image sharpness checks, type:
+     * float32_t, default: 0.29f", "farAwayDisparityLimit": "Maximum disparity allowed for distant
      * objects, type: float32_t, default: 0.0f", "disparityEdgeThreshold": "Threshold for disparity
      * edge detection, type: float32_t, default: 0.43f", "matchingCostMetric": "Cost metric used in
      * matching algorithm, type: uint32_t, default: 100", "textureMetric": "Texture-based cost
@@ -237,9 +237,10 @@ public:
 
     /**
      * @brief Get Configuration Options
-     * @return A reference string to the JSON configuration options.
-     * @note
-     * TODO: Provide a more detailed introduction about the JSON configuration options.
+     * @return A self-describing JSON Schema (Draft 2020-12) describing the full
+     *         configurable surface of the DepthFromStereo node, plus runtime observations
+     *         (version). The output is loadable standalone in JSON-Schema tools
+     *         (e.g. JEdison) without any out-of-band documentation.
      */
     virtual QCStatus_e GetOptions( std::string &options );
 
@@ -249,6 +250,10 @@ public:
      */
     virtual const QCNodeConfigBase_t &Get() { return m_config; };
 
+    /** @brief Clear inputs/outputs on DeInitialize() so GetOptions() stops reporting stale buffers.
+     */
+    void Reset();
+
 private:
     QCStatus_e VerifyStaticConfig( DataTree &dt, std::string &errors );
     QCStatus_e ParseStaticConfig( DataTree &dt, std::string &errors );
@@ -256,6 +261,8 @@ private:
 
     DepthFromStereo_Config_t m_config;
     std::string m_options;
+    DataTree m_optionsTree;
+    bool m_bSchemaLoaded = false;
 };
 
 
@@ -307,13 +314,13 @@ public:
           sessionConfigMap(),
           configMap(),
           m_session( nullptr ),
-          m_stereoDisparity( nullptr ) {};
+          m_stereoDisparity( nullptr ){};
 
     /**
      * @brief NodeDepthFromStereo Destructor
      * @return None
      */
-    ~DepthFromStereo() {};
+    ~DepthFromStereo(){};
 
     /**
      * @brief Initializes Node Depth From Stereo.
