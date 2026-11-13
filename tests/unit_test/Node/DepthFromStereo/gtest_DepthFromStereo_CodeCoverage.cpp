@@ -28,6 +28,7 @@
 
 #include "DepthFromStereoMock.hpp"
 #include "QC/sample/BufferManager.hpp"
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -355,6 +356,195 @@ TEST_F( DepthFromStereoCodeCoverageTest, GetOptions_ReturnsNonEmptyString )
     ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( options ) );
     EXPECT_FALSE( options.empty() );
     EXPECT_NE( options.find( "version" ), std::string::npos );
+}
+
+TEST_F( DepthFromStereoCodeCoverageTest, GetOptions_SchemaStructure )
+{
+    std::string options;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( options ) );
+    ASSERT_FALSE( options.empty() );
+
+    DataTree dt;
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, dt.Load( options, errors ) );
+
+    ASSERT_TRUE( dt.Exists( "version" ) );
+    EXPECT_EQ( static_cast<uint32_t>( QCNODE_DFS_VERSION ), dt.Get<uint32_t>( "version", 0 ) );
+
+    ASSERT_TRUE( dt.Exists( "config" ) );
+    EXPECT_EQ( "https://json-schema.org/draft/2020-12/schema",
+               dt.Get<std::string>( "config.$schema", "" ) );
+    EXPECT_EQ( "object", dt.Get<std::string>( "config.type", "" ) );
+    EXPECT_EQ( "#/$defs/staticConfig", dt.Get<std::string>( "config.properties.static.$ref", "" ) );
+    EXPECT_FALSE( dt.Get<bool>( "config.additionalProperties", true ) );
+
+    ASSERT_TRUE( dt.Exists( "config.$defs.staticConfig" ) );
+    EXPECT_EQ( "DepthFromStereo Static Config",
+               dt.Get<std::string>( "config.$defs.staticConfig.title", "" ) );
+
+    // type / executeMode — common params expected on every node.
+    EXPECT_EQ( "DepthFromStereo",
+               dt.Get<std::string>( "config.$defs.staticConfig.properties.type.const", "" ) );
+    std::vector<std::string> requiredFields =
+            dt.Get<std::string>( "config.$defs.staticConfig.required", std::vector<std::string>{} );
+    // type/schemaVersion are intentionally NOT required: VerifyStaticConfig
+    // never checks either, so declaring them required would make the schema
+    // reject configs the node actually accepts.
+    EXPECT_EQ( requiredFields.end(),
+               std::find( requiredFields.begin(), requiredFields.end(), "type" ) );
+    EXPECT_EQ( requiredFields.end(),
+               std::find( requiredFields.begin(), requiredFields.end(), "schemaVersion" ) );
+    EXPECT_NE( requiredFields.end(),
+               std::find( requiredFields.begin(), requiredFields.end(), "name" ) );
+    EXPECT_NE( requiredFields.end(),
+               std::find( requiredFields.begin(), requiredFields.end(), "width" ) );
+    EXPECT_NE( requiredFields.end(),
+               std::find( requiredFields.begin(), requiredFields.end(), "height" ) );
+    EXPECT_NE( requiredFields.end(),
+               std::find( requiredFields.begin(), requiredFields.end(), "fps" ) );
+    EXPECT_EQ( "sync", dt.Get<std::string>(
+                               "config.$defs.staticConfig.properties.executeMode.default", "" ) );
+
+    ASSERT_TRUE( dt.Exists( "config.$defs.schemaVersion" ) );
+    EXPECT_EQ( "1.0.0", dt.Get<std::string>( "config.$defs.schemaVersion.const", "" ) );
+
+    // buffers / bufferIdMap — present (as empty placeholders) before
+    // VerifyAndSet has been called.
+    std::vector<DataTree> emptyInputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.inputs", emptyInputs ) );
+    EXPECT_TRUE( emptyInputs.empty() );
+    std::vector<DataTree> emptyOutputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.outputs", emptyOutputs ) );
+    EXPECT_TRUE( emptyOutputs.empty() );
+    std::vector<DataTree> emptyBufferIdMap;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "bufferIdMap", emptyBufferIdMap ) );
+    EXPECT_TRUE( emptyBufferIdMap.empty() );
+
+    // Schema is cached: second call must return identical output.
+    std::string options2;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( options2 ) );
+    EXPECT_EQ( options, options2 );
+}
+
+TEST_F( DepthFromStereoCodeCoverageTest, GetOptions_BuffersPopulatedAfterVerifyAndSet )
+{
+    std::string config =
+            R"({"static": {"name": "TEST", "width": 1920, "height": 1024, "fps": 30}})";
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->VerifyAndSet( config, errors ) );
+
+    std::string options;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( options ) );
+
+    DataTree dt;
+    ASSERT_EQ( QC_STATUS_OK, dt.Load( options, errors ) );
+
+    std::vector<DataTree> inputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.inputs", inputs ) );
+    ASSERT_EQ( 2U, inputs.size() );
+    EXPECT_EQ( "primaryImage", inputs[0].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( "image", inputs[0].Get<std::string>( "bufferType", "" ) );
+    EXPECT_EQ( 1920U, inputs[0].Get<uint32_t>( "imageProps.width", 0U ) );
+    EXPECT_EQ( 1024U, inputs[0].Get<uint32_t>( "imageProps.height", 0U ) );
+    EXPECT_EQ( "auxiliaryImage", inputs[1].Get<std::string>( "name", "" ) );
+
+    // default config has confidenceOutputEn == true, so both outputs exist.
+    std::vector<DataTree> outputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.outputs", outputs ) );
+    ASSERT_EQ( 2U, outputs.size() );
+    EXPECT_EQ( "disparityMap", outputs[0].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( "tensor", outputs[0].Get<std::string>( "bufferType", "" ) );
+    EXPECT_EQ( "disparityConfidence", outputs[1].Get<std::string>( "name", "" ) );
+
+    std::vector<DataTree> bufferIdMap;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "bufferIdMap", bufferIdMap ) );
+    ASSERT_EQ( 4U, bufferIdMap.size() );
+    EXPECT_EQ( "primaryImage", bufferIdMap[0].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 0U, bufferIdMap[0].Get<uint32_t>( "id", UINT32_MAX ) );
+    EXPECT_EQ( "auxiliaryImage", bufferIdMap[1].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 1U, bufferIdMap[1].Get<uint32_t>( "id", UINT32_MAX ) );
+    EXPECT_EQ( "disparityMap", bufferIdMap[2].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 2U, bufferIdMap[2].Get<uint32_t>( "id", UINT32_MAX ) );
+    EXPECT_EQ( "disparityConfidence", bufferIdMap[3].Get<std::string>( "name", "" ) );
+    EXPECT_EQ( 3U, bufferIdMap[3].Get<uint32_t>( "id", UINT32_MAX ) );
+}
+
+TEST_F( DepthFromStereoCodeCoverageTest, GetOptions_ConfidenceDisabled_OmitsConfidenceBuffer )
+{
+    std::string config = R"({"static": {"name": "TEST", "width": 1920, "height": 1024,
+                                        "fps": 30, "confidenceOutputEn": false}})";
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->VerifyAndSet( config, errors ) );
+
+    std::string options;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( options ) );
+
+    DataTree dt;
+    ASSERT_EQ( QC_STATUS_OK, dt.Load( options, errors ) );
+
+    std::vector<DataTree> outputs;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "buffers.outputs", outputs ) );
+    ASSERT_EQ( 1U, outputs.size() );
+    EXPECT_EQ( "disparityMap", outputs[0].Get<std::string>( "name", "" ) );
+
+    std::vector<DataTree> bufferIdMap;
+    ASSERT_EQ( QC_STATUS_OK, dt.Get( "bufferIdMap", bufferIdMap ) );
+    ASSERT_EQ( 3U, bufferIdMap.size() );
+    EXPECT_EQ( "disparityMap", bufferIdMap[2].Get<std::string>( "name", "" ) );
+}
+
+/**
+ * @brief Test that Reset() clears GetOptions()'s buffers/bufferIdMap without
+ * re-parsing the schema.
+ * @coverage DepthFromStereoConfigIfs::Reset(), wired into
+ * DepthFromStereo::DeInitialize()
+ * @expected Before Reset(): buffers.inputs/outputs and bufferIdMap are
+ * populated. After Reset(): all three are empty (no stale buffers from a
+ * torn-down node), while config.$defs.staticConfig.title is unchanged (the
+ * schema itself was cached once and never re-parsed).
+ */
+TEST_F( DepthFromStereoCodeCoverageTest, Reset_ClearsBuffersWithoutReparsingSchema )
+{
+    std::string config =
+            R"({"static": {"name": "TEST", "width": 1920, "height": 1024, "fps": 30}})";
+    std::string errors;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->VerifyAndSet( config, errors ) );
+
+    std::string optionsBefore;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( optionsBefore ) );
+
+    DataTree before;
+    ASSERT_EQ( QC_STATUS_OK, before.Load( optionsBefore, errors ) );
+
+    std::vector<DataTree> inputsBefore, outputsBefore, bufferIdMapBefore;
+    ASSERT_EQ( QC_STATUS_OK, before.Get( "buffers.inputs", inputsBefore ) );
+    ASSERT_EQ( QC_STATUS_OK, before.Get( "buffers.outputs", outputsBefore ) );
+    ASSERT_EQ( QC_STATUS_OK, before.Get( "bufferIdMap", bufferIdMapBefore ) );
+    EXPECT_FALSE( inputsBefore.empty() );
+    EXPECT_FALSE( outputsBefore.empty() );
+    EXPECT_FALSE( bufferIdMapBefore.empty() );
+    const std::string titleBefore =
+            before.Get<std::string>( "config.$defs.staticConfig.title", "" );
+    EXPECT_FALSE( titleBefore.empty() );
+
+    configIfs->Reset();
+
+    std::string optionsAfter;
+    ASSERT_EQ( QC_STATUS_OK, configIfs->GetOptions( optionsAfter ) );
+
+    DataTree after;
+    ASSERT_EQ( QC_STATUS_OK, after.Load( optionsAfter, errors ) );
+
+    std::vector<DataTree> inputsAfter, outputsAfter, bufferIdMapAfter;
+    (void) after.Get( "buffers.inputs", inputsAfter );
+    (void) after.Get( "buffers.outputs", outputsAfter );
+    (void) after.Get( "bufferIdMap", bufferIdMapAfter );
+    EXPECT_TRUE( inputsAfter.empty() );
+    EXPECT_TRUE( outputsAfter.empty() );
+    EXPECT_TRUE( bufferIdMapAfter.empty() );
+
+    // Schema itself must not have been re-parsed (cached once, same value).
+    EXPECT_EQ( titleBefore, after.Get<std::string>( "config.$defs.staticConfig.title", "" ) );
 }
 
 TEST_F( DepthFromStereoCodeCoverageTest, ConfigConstructor_DefaultValues )
