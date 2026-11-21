@@ -49,8 +49,7 @@ QCStatus_e QCLoggerRegistry::Register( Logger *pLogger )
             if ( registeredName != originalName )
             {
                 pLogger->SetNameForRegistry( registeredName );
-                (void) fprintf( stderr,
-                                "WARNING: duplicate logger name '%s'; registered as '%s'\n",
+                (void) fprintf( stderr, "WARNING: duplicate logger name '%s'; registered as '%s'\n",
                                 originalName.c_str(), registeredName.c_str() );
             }
             (void) m_loggers.emplace( pLogger->GetName(), pLogger );
@@ -93,7 +92,7 @@ QCStatus_e QCLoggerRegistry::GetNumber( uint32_t &count ) const
 QCStatus_e QCLoggerRegistry::GetLogger( LoggerName_t *pNameArray, uint32_t count ) const
 {
     QCStatus_e status = QC_STATUS_OK;
-    if ( ( nullptr == pNameArray ) && ( 0U != count ) )
+    if ( ( nullptr == pNameArray ) || ( 0U == count ) )
     {
         status = QC_STATUS_BAD_ARGUMENTS;
     }

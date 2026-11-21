@@ -388,9 +388,10 @@ TEST( Logger, RuntimeControlAndRegistry )
 
     ASSERT_EQ( QC_STATUS_OK, registry.GetNumber( count ) );
     ASSERT_GE( count, 2U );
-    ASSERT_EQ( QC_STATUS_NO_RESOURCE, registry.GetLogger( nullptr, 0U ) );
+    ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS, registry.GetLogger( nullptr, 0U ) );
     ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS, registry.GetLogger( nullptr, count ) );
     std::vector<QCLoggerRegistry::LoggerName_t> names( count );
+    ASSERT_EQ( QC_STATUS_BAD_ARGUMENTS, registry.GetLogger( names.data(), 0U ) );
     ASSERT_EQ( QC_STATUS_OK, registry.GetLogger( names.data(), count ) );
     ASSERT_NE( std::find_if( names.begin(), names.end(),
                              []( const auto &name ) {
