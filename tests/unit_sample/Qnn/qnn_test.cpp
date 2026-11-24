@@ -223,16 +223,17 @@ public:
 
     void EventCallback( const QCNodeEventInfo_t &info )
     {
+        std::lock_guard<std::mutex> lock( m_lock );
         if ( QC_STATUS_OK == info.status )
         {
             m_asyncResult = 0;
-            m_condVar.notify_one();
         }
         else
         {
             m_asyncResult = 0xdeadbeef; /* TODO: */
-            m_condVar.notify_one();
         }
+        m_bAsyncDone = true;
+        m_condVar.notify_one();
     }
 
     QCStatus_e Init( QnnTest_Parameters_t &params )
@@ -251,6 +252,11 @@ public:
                 inputs.size() );
 
         auto begin = std::chrono::high_resolution_clock::now();
+        if ( true == m_bAsync )
+        {
+            /* -a must select the async execute mode explicitly; the default is sync */
+            params.dt.Set<std::string>( "executeMode", "async" );
+        }
         m_config.Set( "static", params.dt );
         QCNodeInit_t config = {
                 m_config.Dump(),
@@ -387,6 +393,12 @@ public:
         }
 
         auto begin = std::chrono::high_resolution_clock::now();
+        if ( true == m_bAsync )
+        {
+            std::lock_guard<std::mutex> lock( m_lock );
+            m_bAsyncDone = false;
+            m_asyncResult = 0;
+        }
         ret = m_qnn.ProcessFrameDescriptor( *m_pFrameDesc );
         if ( QC_STATUS_OK != ret )
         {
@@ -397,8 +409,15 @@ public:
             if ( true == m_bAsync )
             {
                 std::unique_lock<std::mutex> lock( m_lock );
-                (void) m_condVar.wait_for( lock, std::chrono::milliseconds( 1000 ) );
-                if ( 0 != m_asyncResult )
+                bool bDone = m_condVar.wait_for( lock, std::chrono::milliseconds( 1000 ),
+                                                 [this] { return m_bAsyncDone; } );
+                if ( false == bDone )
+                {
+                    printf( "[%s] QNN Async Execute timeout: no callback within 1000 ms\n",
+                            name.c_str() );
+                    ret = QC_STATUS_TIMEOUT;
+                }
+                else if ( 0 != m_asyncResult )
                 {
                     printf( "[%s] QNN Async Execute failed: %" PRIu64 "\n", name.c_str(),
                             m_asyncResult );
@@ -523,6 +542,7 @@ private:
 
     bool m_bAsync = false;
     uint64_t m_asyncResult;
+    bool m_bAsyncDone = false;
     std::condition_variable m_condVar;
     std::mutex m_lock;
 

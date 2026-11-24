@@ -419,6 +419,11 @@ private:
 
     QCNodeEventCallBack_t m_callback = nullptr;
 
+    // Whether the backend supports QnnGraph_executeAsync, queried during Initialize() when
+    // executeMode is async. When false, async mode is emulated with graphExecute() and the
+    // user callback is invoked inline (e.g. QNN CPU backend, CR 4695043).
+    bool m_bAsyncSupported = true;
+
     std::mutex m_lock;
     static std::mutex s_lock[QC_PROCESSOR_MAX];
     static QCMap<void *, int, QNN_MAX_DMA_MEM_REF_MAP_ENTRIES>

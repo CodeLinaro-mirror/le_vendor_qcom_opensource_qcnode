@@ -27,16 +27,17 @@ static void Split( std::vector<std::string> &splitString, const std::string &tok
 
 void SampleQnn::EventCallback( const QCNodeEventInfo_t &info )
 {
+    std::lock_guard<std::mutex> lock( m_asyncLock );
     if ( QC_STATUS_OK == info.status )
     {
         m_asyncResult = 0;
-        m_condVar.notify_one();
     }
     else
     {
         m_asyncResult = 0xdeadbeef; /* TODO: */
-        m_condVar.notify_one();
     }
+    m_bAsyncDone = true;
+    m_condVar.notify_one();
 }
 
 SampleQnn::SampleQnn() {}
@@ -366,7 +367,6 @@ QCStatus_e SampleQnn::Start()
 void SampleQnn::Execute()
 {
     QCStatus_e ret;
-    std::mutex mtx;
 
     NodeFrameDescriptor frameDesc( m_inputsInfo.size() + m_outputsInfo.size() + 1 );
 
@@ -506,7 +506,11 @@ void SampleQnn::Execute()
                 PROFILER_BEGIN();
                 if ( true == m_bAsync )
                 {
-                    m_asyncResult = 0xdeadbeef;
+                    {
+                        std::lock_guard<std::mutex> asyncLock( m_asyncLock );
+                        m_asyncResult = 0xdeadbeef;
+                        m_bAsyncDone = false;
+                    }
                     QCReturn<QCFrameDescriptorNodeIfs> result = m_pFrameDescPool->Get();
                     if ( QC_STATUS_OK == result.status )
                     {
@@ -515,9 +519,16 @@ void SampleQnn::Execute()
                         ret = m_qnn.ProcessFrameDescriptor( fd );
                         if ( QC_STATUS_OK == ret )
                         {
-                            std::unique_lock<std::mutex> lock( mtx );
-                            (void) m_condVar.wait_for( lock, std::chrono::milliseconds( 1000 ) );
-                            if ( 0 != m_asyncResult )
+                            std::unique_lock<std::mutex> lock( m_asyncLock );
+                            bool bDone = m_condVar.wait_for( lock, std::chrono::milliseconds( 1000 ),
+                                                             [this] { return m_bAsyncDone; } );
+                            if ( false == bDone )
+                            {
+                                QC_ERROR( "QNN Async Execute timeout for %" PRIu64,
+                                          frames.FrameId( 0 ) );
+                                ret = QC_STATUS_TIMEOUT;
+                            }
+                            else if ( 0 != m_asyncResult )
                             {
                                 QC_ERROR( "QNN Async Execute failed for %" PRIu64 " : %" PRIu64,
                                           frames.FrameId( 0 ), m_asyncResult );

@@ -1622,6 +1622,27 @@ QnnImpl::Initialize( QCNodeEventCallBack_t callback,
         }
     }
 
+    if ( ( QC_STATUS_OK == status ) && ( QC_EXECUTE_MODE_ASYNC == m_config.executeMode ) )
+    {
+        /* Some backends (e.g. QNN CPU) report GRAPH_SUPPORT_ASYNC_EXECUTION as not supported,
+         * yet QnnGraph_executeAsync still returns success and never invokes the notify callback.
+         * Query the capability up front and fall back to synchronous execution (with the user
+         * callback invoked inline) when the backend does not support async execution. */
+        m_bAsyncSupported = true;
+        if ( nullptr != m_qnnFunctionPointers.qnnInterface.propertyHasCapability )
+        {
+            Qnn_ErrorHandle_t capRet = m_qnnFunctionPointers.qnnInterface.propertyHasCapability(
+                    QNN_PROPERTY_GRAPH_SUPPORT_ASYNC_EXECUTION );
+            if ( QNN_PROPERTY_SUPPORTED != capRet )
+            {
+                m_bAsyncSupported = false;
+                QC_WARN( "backend %s does not support async execution (capability %" PRIu64
+                         "), fall back to sync execution with inline callback",
+                         s_Backends[m_config.processor].c_str(), (uint64_t) capRet );
+            }
+        }
+    }
+
     if ( QC_STATUS_OK == status )
     {
         Qnn_ApiVersion_t version;
@@ -2368,10 +2389,37 @@ QCStatus_e QnnImpl::ProcessFrameDescriptor( QCFrameDescriptorNodeIfs &frameDesc 
             {
                 pNotifyParam->pSelf = this;
                 pNotifyParam->pFrameDesc = &frameDesc;
-                retVal = m_qnnFunctionPointers.qnnInterface.graphExecuteAsync(
-                        hGraph, m_inputs.Data(), m_inputs.Size(), m_outputs.Data(),
-                        m_outputs.Size(), m_profileBackendHandle, nullptr, QnnNotifyFn,
-                        pNotifyParam );
+                if ( m_bAsyncSupported )
+                {
+                    retVal = m_qnnFunctionPointers.qnnInterface.graphExecuteAsync(
+                            hGraph, m_inputs.Data(), m_inputs.Size(), m_outputs.Data(),
+                            m_outputs.Size(), m_profileBackendHandle, nullptr, QnnNotifyFn,
+                            pNotifyParam );
+                    if ( QNN_GRAPH_NO_ERROR != retVal )
+                    {
+                        /* a failed executeAsync never calls the notify function,
+                         * so return the slot here to avoid leaking it */
+                        m_notifyParamQ.Push( pNotifyParam );
+                    }
+                }
+                else
+                {
+                    retVal = m_qnnFunctionPointers.qnnInterface.graphExecute(
+                            hGraph, m_inputs.Data(), m_inputs.Size(), m_outputs.Data(),
+                            m_outputs.Size(), m_profileBackendHandle, nullptr );
+                    if ( QNN_GRAPH_NO_ERROR == retVal )
+                    {
+                        /* emulate async completion: invokes the user callback and
+                         * returns the slot to m_notifyParamQ */
+                        Qnn_NotifyStatus_t notifyStatus;
+                        notifyStatus.error = QNN_SUCCESS;
+                        QnnNotifyFn( *pNotifyParam, notifyStatus );
+                    }
+                    else
+                    {
+                        m_notifyParamQ.Push( pNotifyParam );
+                    }
+                }
             }
             else
             {

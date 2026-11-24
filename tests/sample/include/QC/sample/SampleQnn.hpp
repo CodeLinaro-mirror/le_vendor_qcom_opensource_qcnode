@@ -82,6 +82,10 @@ private:
     QCAllocationCache_e m_bufferCache = QC_CACHEABLE;
     bool m_bAsync = false;
     std::condition_variable m_condVar;
+    /* guards m_asyncResult/m_bAsyncDone; the callback may run inline inside
+     * ProcessFrameDescriptor() (e.g. QNN CPU sync fallback), before the wait starts */
+    std::mutex m_asyncLock;
+    bool m_bAsyncDone = false;
 
     std::string m_inputTopicName;
     std::string m_outputTopicName;
